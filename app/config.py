@@ -69,7 +69,7 @@ class Settings:
         self.database_url = _db_url()
         self.app_secret = _secret()
         self.cron_secret = os.getenv("CRON_SECRET", "")                                                # Vercel Cron shu qiymatni Authorization: Bearer bilan yuboradi
-        self.tick_seconds = max(5, min(280, int(os.getenv("TICK_SECONDS", "55"))))                     # bitta cron chaqiruvi shuncha vaqt ishlaydi
+        self.tick_seconds = max(5, min(280, int(os.getenv("TICK_SECONDS", "25"))))                     # bitta cron chaqiruvi shuncha vaqt ishlaydi
         self.public_url = (os.getenv("PUBLIC_URL") or os.getenv("VERCEL_PROJECT_PRODUCTION_URL") or "").strip().rstrip("/")
         self.webhook_secret = hmac.new(self.app_secret.encode(), b"tg-webhook", hashlib.sha256).hexdigest()[:48]
         # Telegram

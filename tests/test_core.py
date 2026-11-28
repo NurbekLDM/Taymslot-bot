@@ -386,7 +386,7 @@ def test_cron_and_webhook_need_secret(env):
         assert c.get("/api/cron/tick", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert c.get("/api/cron/tick", headers={"Authorization": "Bearer cron-secret-123"}).json()["ok"] is True
     finally:
-        settings.cron_secret, settings.tick_seconds = "", 55
+        settings.cron_secret, settings.tick_seconds = "", 25
     env.tg.sent.clear()                                                    # tick yangi nakladnoylar haqida xabar yuborgan
     upd = {"update_id": 1, "message": {"message_id": 5, "chat": {"id": 1001, "type": "private"}, "from": {"id": 1001, "first_name": "Ali"}, "text": "/slot"}}
     assert c.post("/api/tg/webhook", json=upd).status_code == 403

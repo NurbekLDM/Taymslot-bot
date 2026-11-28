@@ -48,12 +48,14 @@ bot — **webhook** orqali (`/api/tg/webhook`), kuzatuv — har daqiqada **cron*
 3. `vercel --prod` (yoki GitHub'dan import). Keyin admin panel → **Sozlamalar → «Webhookni ulash»** ni bir marta bosing, Uzum akkauntini ulang.
 4. **Kuzatuvni ishga tushiruvchi pinger.** Vercel Hobby (tekin) tarifida cron kuniga faqat bir marta ishlaydi, shuning uchun `vercel.json` da cron yo'q.
    Tashqi tekin pinger (masalan cron-job.org) **har daqiqada** shuni chaqirsin:
-   `GET https://<domen>/api/cron/tick`, sarlavha `Authorization: Bearer <CRON_SECRET>`, timeout 60 soniyadan kam bo'lmasin (yoki javobni kutmasin).
+   `GET https://<domen>/api/cron/tick`, sarlavha `Authorization: Bearer <CRON_SECRET>`, timeout — eng kattasi (30 soniya).
+   Pinger javobni 30 soniyadan ortiq kutmaydi, shuning uchun bitta chaqiruv standart **25 soniya** ishlaydi (`TICK_SECONDS=25`):
+   har daqiqaning 25 soniyasida slotlar har ~5 soniyada tekshiriladi, qolgan 35 soniyada tanaffus.
    Pinger ishlamasa bot javob beradi, lekin slotlar tekshirilmaydi.
 
 Vercel Pro'ga o'tsangiz pinger o'rniga `vercel.json` ga qo'shing: `"crons": [{ "path": "/api/cron/tick", "schedule": "* * * * *" }]`.
 Tekin tarifda funksiya ishlash vaqti cheklangan: tick deyarli uzluksiz ishlagani uchun limitga yetib qolishi mumkin — Vercel → Usage'ni kuzating,
-kerak bo'lsa `TICK_SECONDS` ni kamaytiring (masalan 25: har daqiqaning 25 soniyasi tekshiriladi).
+kerak bo'lsa `TICK_SECONDS` ni kamaytiring. Pro cron bilan `TICK_SECONDS=55` qo'ying — tanaffus deyarli qolmaydi.
 
 Farqlari: ikki tick orasida bir necha soniya tanaffus bo'ladi; so'rovlar tezligi cheklovi (pacer) faqat bitta nusxa ichida amal qiladi,
 shuning uchun foydalanuvchi tugma bosgan payt fon tekshiruvi bilan ustma-ust tushishi mumkin (ikki marta band qilishdan baza UNIQUE himoyasi saqlaydi).
