@@ -152,12 +152,17 @@ def matches(w: W, start: datetime | None, end: datetime | None, now: datetime) -
     return w.date_from <= start.astimezone(TZ).date() <= w.date_to and _fits_hours(w, start, end)
 
 
+def near_days(w: W) -> int:
+    """Tanlangan sanalardan keyin yana necha kun «so'rab ko'riladi». Foydalanuvchi tanlamagan (eski / avto) kuzatuvda — standart."""
+    return NEAR_DAYS if w.near_days is None else max(0, min(7, int(w.near_days)))
+
+
 def near(w: W, start: datetime | None, end: datetime | None, now: datetime) -> bool:
     """Tanlangan sanalardan keyingi 1–4 kun ichidagi, soatlarga mos slot. Faqat so'raladi."""
     if start is None or end is None or start <= now or end <= start:
         return False
     d = start.astimezone(TZ).date()
-    return w.date_to < d <= w.date_to + timedelta(days=NEAR_DAYS) and _fits_hours(w, start, end)
+    return w.date_to < d <= w.date_to + timedelta(days=near_days(w)) and _fits_hours(w, start, end)
 
 
 def _slot(raw: dict) -> dict:
@@ -229,14 +234,14 @@ def _answer(w: W, slots: list[dict], now: datetime) -> str:
     inside = [s for s in free if w.date_from <= day(s) <= w.date_to]
     if inside:
         return f"Uzum javob berdi: tanlangan sanalarda {len(inside)} ta bo'sh slot bor, lekin soatlarga mos emas (masalan, {_when(inside[0], now)})"
-    after = [s for s in free if w.date_to < day(s) <= w.date_to + timedelta(days=NEAR_DAYS)]
+    after = [s for s in free if w.date_to < day(s) <= w.date_to + timedelta(days=near_days(w))]
     if after:
         return (f"Uzum javob berdi: tanlangan sanalarda bo'sh slot yo'q; eng yaqini {_when(after[0], now)} — oxirgi kundan "
                 f"{(day(after[0]) - w.date_to).days} kun keyin, sanani uzaytirsangiz band qilish mumkin")
     before = [s for s in free if day(s) < w.date_from]
     if before:
         return f"Uzum javob berdi: tanlangan sanalarda bo'sh slot yo'q; Uzum ertaroq kunni beryapti: {_when(before[-1], now)}"
-    return f"Uzum javob berdi: tanlangan sanalarda va keyingi {NEAR_DAYS} kunda bo'sh slot yo'q (eng ertasi {_when(free[0], now)} — bu juda uzoq)"
+    return f"Uzum javob berdi: tanlangan sanalarda va keyingi {near_days(w)} kunda bo'sh slot yo'q (eng ertasi {_when(free[0], now)} — bu juda uzoq)"
 
 
 # ─── yordamchilar ───────────────────────────────────────────────────────────────
@@ -770,7 +775,7 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
     seek = seeking(w)
     if (w.status != "ACTIVE" and not seek) or shop is None:
         return "skipped"
-    if seek and (window(w)[1] + timedelta(days=NEAR_DAYS) <= now or w.booked_from is None or aware(w.booked_from) - now < SEEK_MIN_LEAD):
+    if seek and (window(w)[1] + timedelta(days=near_days(w)) <= now or w.booked_from is None or aware(w.booked_from) - now < SEEK_MIN_LEAD):
         _seek_end(w, "TOO_LATE" if w.booked_from is not None and aware(w.booked_from) - now < SEEK_MIN_LEAD else "WINDOW_ENDED", now)
         db.commit()
         return "seek_end"
@@ -948,7 +953,7 @@ def active_count(db, user_id: int) -> int:
 
 
 def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: date, dt: date, tf: str, tt: str, mode: str, *,
-                 actor: str, consent: bool = False, auto: bool = False) -> W:
+                 actor: str, consent: bool = False, auto: bool = False, near_days: int | None = None) -> W:
     c = D.cfg(db)
     if not c.get("enabled", True):
         raise ServiceError("FEATURE_DISABLED", "Taymslot kuzatuvchi vaqtincha o'chirilgan")
@@ -993,6 +998,8 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
         w.consent_at, w.consent_by = now, actor[:200]
     if old:
         w.moving_from, w.moving_to = old
+    if near_days is not None:
+        w.near_days = max(0, min(7, int(near_days)))
     db.add(w)
     db.flush()
     _log(w, "created", ("Avtomatik kuzatuv yaratildi" if auto else "Kuzatuv yaratildi") + (" (topilsa band qilish, rozilik berilgan)" if mode == "BOOK" else " (faqat xabar berish)"), now)

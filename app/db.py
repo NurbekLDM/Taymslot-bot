@@ -148,6 +148,7 @@ class Watch(Base):
     booked_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     moving_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # surish kuzatuvi: yaratilgan paytdagi (eski) slot
     moving_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    near_days: Mapped[int | None] = mapped_column(Integer)                      # oraliqdan keyin yana necha kun so'rab ko'riladi (None = standart)
     booked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     seek_earlier: Mapped[bool] = mapped_column(Boolean, default=False)
     earlier_slots: Mapped[list | None] = mapped_column(JSON)
@@ -285,7 +286,7 @@ def set_cfg(db, patch: dict) -> dict:
     return cfg(db)
 
 
-SCHEMA = 2                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
+SCHEMA = 3                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
 
 
 def _add_missing_columns() -> None:

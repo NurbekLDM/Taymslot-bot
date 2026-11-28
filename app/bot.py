@@ -427,6 +427,36 @@ def _mode_step(u: D.User) -> tuple[str, dict]:
         TG.kb([[(t(L, "b_auto"), "m:nm:B")], [(t(L, "b_watch"), "m:nm:W")]])
 
 
+def _confirm_step(db, u: D.User) -> tuple[str, dict | None]:
+    """Boshlashdan oldingi xulosa: nima suriladi, qayerga, qancha turadi, Uzum'da nechta o'zgartirish qoladi."""
+    L, st = u.lang, u.state or {}
+    own = _own_invoice(db, u, st.get("inv"))
+    if own is None:
+        return t(L, "a_denied"), None
+    inv, shop = own
+    nx, book = int(st.get("nx") or 0), st.get("mode") == "B"
+    price = 0 if BL.unlimited(u) else BL.price(db)
+    left = inv.updates_left if inv.updates_left is not None else 1
+    lines = [f"📦 <b>№{E(inv.number or '')}</b> · 🛒 {E(shop.name or '')}",
+             t(L, "cf_now", cur=TW.slot_label(L, inv.reserved_from, inv.reserved_to)) if inv.reserved_from is not None else t(L, "cf_noslot"),
+             t(L, "cf_range", df=dm(st["df"]), dt=dm(st["dt"]), tf=st["tf"], tt=st["tt"]) + (t(L, "cf_plus", n=nx) if nx else ""),
+             t(L, "cf_mode_b" if book else "cf_mode_w"),
+             t(L, "cf_free") if price <= 0 else t(L, "cf_pay", price=money(price), bal=money(u.balance)),
+             t(L, "cf_updates", left=max(0, left - 1)), "", t(L, "cf_ask")]
+    rows = [[(("✅ " if nx == n else "") + t(L, "b_plus", n=n), f"m:nx:{n}") for n in (1, 2, 3)],
+            [(t(L, "b_go_move" if inv.reserved_from is not None else "b_go"), "m:go")],
+            [(t(L, "b_edit_days"), "m:ne"), (t(L, "b_cancel"), "m:nc")]]
+    return "\n".join(lines), TG.kb(rows)
+
+
+def _after_dates(db, u: D.User) -> tuple[str, dict | None]:
+    """Sanalar tanlangach: soat va rejim allaqachon tanlangan bo'lsa (kunlarni o'zgartirish) — to'g'ri xulosaga, aks holda soat tanlashga."""
+    L, st = u.lang, u.state or {}
+    if st.get("tf") and st.get("mode"):
+        return _confirm_step(db, u)
+    return t(L, "pick_hours", df=dm(st["df"]), dt=dm(st["dt"])), _hours_kb(L)
+
+
 def _parse_dates(text: str) -> tuple[date, date] | None:
     m = re.match(r"^\s*(\d{1,2})[./](\d{1,2})(?:[./]\d{2,4})?\s*[-–—]\s*(\d{1,2})[./](\d{1,2})(?:[./]\d{2,4})?\s*$", text or "")
     if not m:
@@ -794,7 +824,7 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
                 return
             u.state = {**{k: v for k, v in st.items() if k != "d1"}, "s": "new", "df": df.isoformat(), "dt": dt.isoformat()}
             db.commit()
-            show(t(L, "pick_hours", df=dm(df), dt=dm(dt)), _hours_kb(L))
+            show(*_after_dates(db, u))
         elif act == "nd" and (u.state or {}).get("inv"):
             if arg == "c":
                 u.state = {**u.state, "s": "new_dates"}
@@ -803,9 +833,9 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
                 return TG.send(cid, t(L, "ask_dates"))
             today = datetime.now(TZ).date()
             df, dt = today, today + timedelta(days=max(1, min(60, int(arg))))
-            u.state = {**u.state, "s": "new", "df": df.isoformat(), "dt": dt.isoformat()}
+            u.state = {**{k: v for k, v in u.state.items() if k != "d1"}, "s": "new", "df": df.isoformat(), "dt": dt.isoformat()}
             db.commit()
-            show(t(L, "pick_hours", df=dm(df), dt=dm(dt)), _hours_kb(L))
+            show(*_after_dates(db, u))
         elif act == "nh" and (u.state or {}).get("df"):
             if arg == "c":
                 u.state = {**u.state, "s": "new_hours"}
@@ -817,14 +847,30 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
             db.commit()
             show(*_mode_step(u))
         elif act == "nm" and (u.state or {}).get("tf"):
+            u.state = {**u.state, "mode": "B" if arg == "B" else "W", "nx": int((u.state or {}).get("nx") or 0)}
+            db.commit()
+            show(*_confirm_step(db, u))
+        elif act == "nx" and (u.state or {}).get("mode") and arg in ("1", "2", "3"):
+            u.state = {**u.state, "nx": 0 if int(u.state.get("nx") or 0) == int(arg) else int(arg)}     # qayta bosish — bekor
+            db.commit()
+            show(*_confirm_step(db, u))
+        elif act == "ne" and (u.state or {}).get("mode"):
+            u.state = {k: v for k, v in u.state.items() if k not in ("df", "dt", "d1")}
+            db.commit()
+            show(*_calendar(u))
+        elif act == "nc":
+            u.state = None
+            db.commit()
+            show(t(L, "cancelled"))
+        elif act == "go" and (u.state or {}).get("mode") and (u.state or {}).get("df"):
             st = u.state
             own = _own_invoice(db, u, st["inv"])
             if own is None:
                 return TG.answer(cq["id"], t(L, "a_denied"), True)
             inv, shop = own
-            mode = "BOOK" if arg == "B" else "WATCH"
+            mode = "BOOK" if st["mode"] == "B" else "WATCH"
             w = TW.create_watch(db, u, shop, inv.external_id, date.fromisoformat(st["df"]), date.fromisoformat(st["dt"]), st["tf"], st["tt"], mode,
-                                actor=actor_of(u), consent=mode == "BOOK")
+                                actor=actor_of(u), consent=mode == "BOOK", near_days=int(st.get("nx") or 0))
             inv.mark, u.state = "WATCH", None
             db.commit()
             text = t(L, "created_book" if mode == "BOOK" else "created_watch", n=E(w.invoice_number or ""), df=dm(w.date_from), dt=dm(w.date_to), tf=w.time_from, tt=w.time_to)

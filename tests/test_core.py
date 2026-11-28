@@ -571,3 +571,37 @@ def test_calendar_first_tap_is_start_second_is_end(env):
     _tap(env, f"m:cd:{today() - timedelta(days=1):%Y%m%d}")                # o'tgan kun qabul qilinmaydi
     env.db.refresh(env.user)
     assert "d1" not in env.user.state
+
+
+def test_confirm_step_extra_days_and_change_days(env):
+    AU.sync_shop(env.db, env.shop, notify=False)
+    inv = env.db.scalars(select(D.Invoice).where(D.Invoice.external_id == "8002")).one()
+    a, b = today() + timedelta(days=1), today() + timedelta(days=2)
+    for data in (f"m:ni:{inv.id}", f"m:cd:{a:%Y%m%d}", f"m:cd:{b:%Y%m%d}", "m:nh:0", "m:nm:W"):
+        _tap(env, data)
+    assert not env.db.scalars(select(D.Watch)).all()                       # rejim tanlangach hali hech narsa yaratilmaydi — avval xulosa
+    text = next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))
+    assert "20 000" in text and "1 tasi ishlatiladi, 1 tasi qoladi" in text
+    _tap(env, "m:nx:2")
+    assert any(x["text"].startswith("✅") for row in _kb(env) for x in row)
+    _tap(env, "m:ne")                                                      # kunlarni o'zgartirish: soat va rejim saqlanadi
+    c = today() + timedelta(days=4)
+    _tap(env, f"m:cd:{c:%Y%m%d}")
+    _tap(env, f"m:cd:{c:%Y%m%d}")
+    env.db.refresh(env.user)
+    assert env.user.state["df"] == env.user.state["dt"] == c.isoformat() and env.user.state["mode"] == "W" and env.user.state["nx"] == 2
+    _tap(env, "m:go")
+    w = env.db.scalars(select(D.Watch)).one()
+    assert (w.date_from, w.date_to, w.near_days, w.mode) == (c, c, 2, "WATCH")
+    slot = lambda d: TW.parse_ts(ms(d, 9))                                 # noqa: E731
+    assert TW.near(w, slot(c + timedelta(days=2)), slot(c + timedelta(days=2)) + timedelta(hours=1), D.now())
+    assert not TW.near(w, slot(c + timedelta(days=3)), slot(c + timedelta(days=3)) + timedelta(hours=1), D.now())
+
+
+def test_cancel_on_confirm_step_creates_nothing(env):
+    AU.sync_shop(env.db, env.shop, notify=False)
+    inv = env.db.scalars(select(D.Invoice).where(D.Invoice.external_id == "8002")).one()
+    for data in (f"m:ni:{inv.id}", "m:nd:7", "m:nh:0", "m:nm:B", "m:nc"):
+        _tap(env, data)
+    env.db.refresh(env.user)
+    assert env.user.state is None and not env.db.scalars(select(D.Watch)).all()
