@@ -26,7 +26,35 @@ def cron_tick(request: Request):
     got = request.headers.get("authorization") or ""
     if not settings.cron_secret or not hmac.compare_digest(got.encode(), f"Bearer {settings.cron_secret}".encode()):
         raise HTTPException(401, "Ruxsat yo'q")
-    return WK.tick(settings.tick_seconds)
+    if request.query_params.get("leg") == "2":                       # zanjirning ikkinchi bo'lagi: o'zimiz chaqirganmiz, davomi yo'q
+        return WK.tick(settings.tick_chain_seconds)
+    out = WK.tick(settings.tick_seconds)
+    if settings.tick_chain_seconds > 0 and not out.get("busy"):
+        out["chained"] = kick(_base(request) + "/api/cron/tick?leg=2")
+    return out
+
+
+def _base(request: Request | None) -> str:
+    base = settings.public_url or (str(request.base_url).rstrip("/") if request is not None else "")
+    if base and not base.startswith("http"):
+        base = "https://" + base
+    if settings.serverless and base.startswith("http://"):           # Vercel proksi ortida sxema http ko'rinishi mumkin
+        base = "https://" + base[7:]
+    return base
+
+
+def kick(url: str) -> bool:
+    """Ikkinchi bo'lakni ishga tushirish: so'rov yuboriladi, javob kutilmaydi (u o'zi alohida chaqiruv bo'lib ~30 s ishlaydi).
+    Tashqi pinger javobni ~30 s kutadi, shuning uchun bitta uzun tick o'rniga ikkita ketma-ket bo'lak."""
+    import httpx
+    try:
+        httpx.get(url, headers={"Authorization": f"Bearer {settings.cron_secret}"}, timeout=httpx.Timeout(3.0, connect=5.0))
+    except httpx.ReadTimeout:
+        return True                                                   # kutilgan holat: bo'lak ishlayapti
+    except httpx.HTTPError as e:
+        log.warning("zanjir ishga tushmadi: %s", type(e).__name__)
+        return False
+    return True
 
 
 @router.post("/api/tg/webhook")
@@ -53,10 +81,7 @@ def _handle(upd: dict) -> None:
 
 
 def webhook_url(request: Request | None = None) -> str:
-    base = settings.public_url or (str(request.base_url).rstrip("/") if request is not None else "")
-    if base and not base.startswith("http"):
-        base = "https://" + base
-    return base + "/api/tg/webhook"
+    return _base(request) + "/api/tg/webhook"
 
 
 def webhook_info() -> dict:

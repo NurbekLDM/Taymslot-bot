@@ -381,12 +381,12 @@ def test_cron_and_webhook_need_secret(env):
     from app.main import app
     c = TestClient(app)
     assert c.get("/api/cron/tick").status_code == 401                      # CRON_SECRET yo'q → hech kim chaqira olmaydi
-    settings.cron_secret, settings.tick_seconds = "cron-secret-123", 0.1
+    settings.cron_secret, settings.tick_seconds, chain, settings.tick_chain_seconds = "cron-secret-123", 0.1, settings.tick_chain_seconds, 0
     try:
         assert c.get("/api/cron/tick", headers={"Authorization": "Bearer wrong"}).status_code == 401
         assert c.get("/api/cron/tick", headers={"Authorization": "Bearer cron-secret-123"}).json()["ok"] is True
     finally:
-        settings.cron_secret, settings.tick_seconds = "", 25
+        settings.cron_secret, settings.tick_seconds, settings.tick_chain_seconds = "", 25, chain
     env.tg.sent.clear()                                                    # tick yangi nakladnoylar haqida xabar yuborgan
     upd = {"update_id": 1, "message": {"message_id": 5, "chat": {"id": 1001, "type": "private"}, "from": {"id": 1001, "first_name": "Ali"}, "text": "/slot"}}
     assert c.post("/api/tg/webhook", json=upd).status_code == 403
@@ -394,3 +394,25 @@ def test_cron_and_webhook_need_secret(env):
     assert not env.tg.sent
     assert c.post("/api/tg/webhook", json=upd, headers={"X-Telegram-Bot-Api-Secret-Token": settings.webhook_secret}).status_code == 200
     assert any(m == "sendMessage" and p["chat_id"] == 1001 for m, p in env.tg.sent)
+
+
+def test_tick_chains_second_leg_once(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import serverless as SV
+    from app import workers as WK
+    from app.config import settings
+    from app.main import app
+    kicked, ran = [], []
+    monkeypatch.setattr(SV, "kick", lambda url: kicked.append(url) or True)
+    monkeypatch.setattr(WK, "tick", lambda seconds: ran.append(seconds) or {"ok": True})
+    monkeypatch.setattr(settings, "cron_secret", "s3")
+    monkeypatch.setattr(settings, "tick_seconds", 25)
+    monkeypatch.setattr(settings, "tick_chain_seconds", 30)
+    c, h = TestClient(app), {"Authorization": "Bearer s3"}
+    assert c.get("/api/cron/tick", headers=h).json()["chained"] is True
+    assert ran == [25] and len(kicked) == 1 and kicked[0].endswith("/api/cron/tick?leg=2")
+    assert c.get("/api/cron/tick?leg=2", headers=h).json() == {"ok": True}
+    assert ran == [25, 30] and len(kicked) == 1                           # ikkinchi bo'lak yana zanjir boshlamaydi
+    assert c.get("/api/cron/tick?leg=2").status_code == 401
+    monkeypatch.setattr(WK, "tick", lambda seconds: {"ok": True, "busy": True})
+    assert "chained" not in c.get("/api/cron/tick", headers=h).json() and len(kicked) == 1
