@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -41,7 +42,12 @@ def _build() -> FastAPI:
 
     @a.get("/healthz")
     def healthz():
-        return {"ok": True}
+        if not settings.serverless:
+            return {"ok": True}
+        with db.SessionLocal() as s:                                  # cron ishlayotganini tashqaridan ko'rish uchun: faqat vaqt, maxfiy narsa yo'q
+            t = (getattr(s.get(db.Setting, "tick"), "value", None) or {})
+        at = db.aware(datetime.fromisoformat(t["at"])) if t.get("at") else None
+        return {"ok": True, "lastTickAt": t.get("at"), "lastTickAgoSeconds": int((db.now() - at).total_seconds()) if at else None, "loops": t.get("loops")}
 
     return a
 
