@@ -1,0 +1,1062 @@
+"""Taymslot kuzatuvchi (FBO): bitta nakladnoy uchun Uzum'dan bo'sh slot qidiradi va rozilik bo'lsa band qiladi.
+
+Asosiy qoidalar (o'zgartirilmasin):
+  * hech qachon ikki marta band qilmaslik: booking qatori UNIQUE himoyalar bilan Uzum'ga yozishdan OLDIN commit qilinadi;
+  * 200 javobga ishonmaslik: yozishdan keyin nakladnoy qayta o'qiladi, RESERVED bo'lsagina BOOKED;
+  * noaniq natija (5xx / timeout, qayta o'qishda ham aniqlanmasa) → UNCONFIRMED, hech qachon qayta urinilmaydi;
+  * avto-band faqat: rejim BOOK + rozilik + yozish yoqilgan + obuna faol + oylik limit;
+  * tanlangan sanalardan keyingi (near, ≤ 4 kun) slot hech qachon o'zi band qilinmaydi — faqat so'raladi;
+  * ertaroq slotga ko'chirish faqat inson tugmani bosganda;
+  * har tekshiruv BITTA Uzum so'rovi; 429 — xato emas, qisqa pauza."""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time as _clock
+import uuid
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from app import billing as BL
+from app import db as D
+from app import uzum as U
+from app.db import aware, iso
+
+log = logging.getLogger("taymslot.watcher")
+
+TZ = ZoneInfo("Asia/Tashkent")
+W, B = D.Watch, D.Booking
+OPEN = ("ACTIVE", "BOOKING")
+HELD = ("PENDING", "BOOKED", "UNCONFIRMED")
+MAX_RANGE_DAYS = 60
+FORBIDDEN_STOP = 3
+MAX_BACKOFF = timedelta(minutes=30)
+MAX_RATE_BACKOFF = timedelta(minutes=2)
+RATE_WARN = 3
+RATE_SLOWER, RATE_MAX_SLOW, RATE_EASE = 1.5, 4.0, 0.98
+NEAR_DAYS = 4
+FBO_MIN_SECONDS = 3
+FBO_SPREAD = 0.2
+MAX_LOG = 30
+MAX_FOUND = 12
+MSG_SLOTS = 4
+REANNOUNCE = timedelta(minutes=10)
+REFUSED_FOR = timedelta(minutes=2)
+DOWN_AFTER = 3
+INVOICE_PAGES = 4
+SEEK_MIN_LEAD = timedelta(hours=1)
+SLOT_LEAD = timedelta(hours=1)
+SAME_SLOT = timedelta(seconds=60)
+MOVE_LOCK_WAIT = 4.0
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+MONTHS = {"uz": ["yanvar", "fevral", "mart", "aprel", "may", "iyun", "iyul", "avgust", "sentabr", "oktabr", "noyabr", "dekabr"],
+          "ru": ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]}
+
+STOP = {
+    "NOT_EDITABLE": "Nakladnoyni o'zgartirib bo'lmaydi (Uzum: Invoice cannot be edited). Kuzatuv to'xtatildi.",
+    "ALREADY_RESERVED": "Nakladnoyda slot allaqachon band qilingan — qayta band qilinmaydi. Kuzatuv to'xtatildi.",
+    "NO_UPDATES_LEFT": "Nakladnoyda slotni tanlash imkoniyati qolmagan. Kuzatuv to'xtatildi.",
+    "NOT_CREATED": "Nakladnoy holati CREATED emas — slot tanlab bo'lmaydi. Kuzatuv to'xtatildi.",
+    "INVOICE_NOT_FOUND": "Nakladnoy Uzum kabinetida topilmadi. Kuzatuv to'xtatildi.",
+    "FBO_FORBIDDEN": "Menejer akkauntida nakladnoy (INVOICE) ruxsati yo'q (Uzum 403). Kuzatuv to'xtatildi.",
+    "UNCONFIRMED": "Band qilish natijasini tasdiqlab bo'lmadi — Uzum kabinetida tekshiring. Qayta urinilmaydi.",
+    "REJECTED": "Uzum band qilishni rad etdi. Kuzatuv to'xtatildi.",
+    "EXPIRED": "Kuzatuv muddati tugadi.",
+    "CANCELED": "Foydalanuvchi to'xtatdi.",
+    "SHOP_REMOVED": "Do'kon uzildi. Kuzatuv to'xtatildi.",
+}
+SEEK_STOP = {
+    "NO_UPDATES_LEFT": "Slotni o'zgartirish imkoniyati qolmadi — ertaroq slot qidirilmaydi.",
+    "NOT_CREATED": "Nakladnoy holati CREATED emas — ertaroq slot qidirilmaydi.",
+    "CHANGED": "Slot Uzum kabinetida o'zgartirilgan — ertaroq slot qidirilmaydi.",
+    "INVOICE_NOT_FOUND": "Nakladnoy Uzum kabinetida topilmadi — ertaroq slot qidirilmaydi.",
+    "TOO_LATE": "Band qilingan slotgacha 1 soatdan kam qoldi — ertaroq slot qidirilmaydi.",
+    "WINDOW_ENDED": "Kuzatuv oralig'i tugadi — ertaroq slot qidirilmaydi.",
+    "DECLINED": "Ertaroq slot kerak emas — qidirish to'xtatildi.",
+    "FBO_FORBIDDEN": "Menejer akkauntida nakladnoy ruxsati yo'q — ertaroq slot qidirilmaydi.",
+    "NOT_EDITABLE": "Nakladnoyni o'zgartirib bo'lmaydi — ertaroq slot qidirilmaydi.",
+    "UNCONFIRMED": "Ko'chirish natijasini tasdiqlab bo'lmadi — Uzum kabinetida tekshiring.",
+}
+
+
+class ServiceError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+wake = threading.Event()          # yangi xabar bor: yuboruvchi oqim darhol uyg'onadi (60 s kutish yo'q)
+
+
+# ─── vaqt ───────────────────────────────────────────────────────────────────────
+
+def parse_ts(v: Any) -> datetime | None:
+    if v is None or v == "" or isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (int, float)) or (isinstance(v, str) and v.strip().isdigit()):
+            return datetime.fromtimestamp(int(v) / 1000, timezone.utc)
+        dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return (dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt).astimezone(timezone.utc)
+
+
+def ms(dt: datetime) -> int:
+    return int(aware(dt).timestamp() * 1000)
+
+
+def slot_label(lang: str, start, end=None) -> str:
+    """«12-oktabr 10:00–12:00» / «12 октября 10:00–12:00» (Toshkent vaqti)."""
+    a = parse_ts(start) if not isinstance(start, datetime) else aware(start)
+    b = parse_ts(end) if not isinstance(end, datetime) else aware(end)
+    if a is None:
+        return ""
+    a = a.astimezone(TZ)
+    m = MONTHS.get(lang, MONTHS["uz"])[a.month - 1]
+    day = f"{a.day} {m}" if lang == "ru" else f"{a.day}-{m}"
+    return f"{day} {a:%H:%M}" + (f"–{b.astimezone(TZ):%H:%M}" if b else "")
+
+
+def window(w: W) -> tuple[datetime, datetime]:
+    hf, mf = map(int, w.time_from.split(":"))
+    ht, mt = map(int, w.time_to.split(":"))
+    return (datetime.combine(w.date_from, time(hf, mf), TZ).astimezone(timezone.utc),
+            datetime.combine(w.date_to, time(ht, mt), TZ).astimezone(timezone.utc))
+
+
+def _fits_hours(w: W, start: datetime, end: datetime) -> bool:
+    """Tanlangan soatlarga mos: time_from dan oldin boshlanmaydi, o'sha kuni time_to gacha tugaydi. 00:00 da tugaydigan slot «24:00»."""
+    ls, le = start.astimezone(TZ), end.astimezone(TZ)
+    end_day, end_hm = le.date(), le.strftime("%H:%M")
+    if le.time() == time(0) and end_day == ls.date() + timedelta(days=1):
+        end_day, end_hm = ls.date(), "24:00"
+    until = "24:00" if w.time_to == "23:59" else w.time_to
+    return end_day == ls.date() and ls.strftime("%H:%M") >= w.time_from and end_hm <= until
+
+
+def matches(w: W, start: datetime | None, end: datetime | None, now: datetime) -> bool:
+    if start is None or end is None or start <= now or end <= start:
+        return False
+    return w.date_from <= start.astimezone(TZ).date() <= w.date_to and _fits_hours(w, start, end)
+
+
+def near(w: W, start: datetime | None, end: datetime | None, now: datetime) -> bool:
+    """Tanlangan sanalardan keyingi 1–4 kun ichidagi, soatlarga mos slot. Faqat so'raladi."""
+    if start is None or end is None or start <= now or end <= start:
+        return False
+    d = start.astimezone(TZ).date()
+    return w.date_to < d <= w.date_to + timedelta(days=NEAR_DAYS) and _fits_hours(w, start, end)
+
+
+def _slot(raw: dict) -> dict:
+    rem = raw.get("remainingCapacity")
+    return {"from": parse_ts(raw.get("timeFrom")), "to": parse_ts(raw.get("timeTo")),
+            "remaining": rem if isinstance(rem, int) and not isinstance(rem, bool) else None}
+
+
+def _free(s: dict) -> bool:
+    return s["remaining"] is None or s["remaining"] > 0
+
+
+def _out(s: dict) -> dict:
+    return {"from": iso(s["from"]), "to": iso(s["to"])}
+
+
+def _dedupe(slots: list[dict]) -> list[dict]:
+    """60 soniyadan kam farq qiladigan ikki boshlanish — bitta slot."""
+    out: list[dict] = []
+    for s in sorted(slots, key=lambda x: x["from"]):
+        if not out or s["from"] - out[-1]["from"] >= SAME_SLOT:
+            out.append(s)
+    return out
+
+
+def _same(a: datetime | None, b: datetime | None) -> bool:
+    return a is not None and b is not None and abs(aware(a) - aware(b)) < SAME_SLOT
+
+
+def seeking(w: W) -> bool:
+    return w.status == "BOOKED" and bool(w.seek_earlier)
+
+
+# ─── tarix ──────────────────────────────────────────────────────────────────────
+
+def _tidy(rows: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for r in rows:
+        last = out[-1] if out else None
+        if last and r.get("kind") in ("wait", "error") and last.get("kind") == r.get("kind") and (r["kind"] == "wait" or last.get("text") == r.get("text")):
+            out[-1] = {**r, "n": int(last.get("n") or 1) + int(r.get("n") or 1)}
+        else:
+            out.append(r)
+    return out
+
+
+def _log(w: W, kind: str, text: str, now: datetime | None = None) -> None:
+    rows = list(w.log or [])
+    row = {"at": iso(now or _now()), "kind": kind, "text": text[:300]}
+    if kind == "check":                                           # «check» har doim bitta va eng yangi o'rinda
+        row["n"] = sum(int(r.get("n") or 1) for r in rows if r.get("kind") == "check") + 1
+        rows = [r for r in rows if r.get("kind") != "check"]
+    w.log = _tidy([*rows, row])[-MAX_LOG:]
+
+
+def _when(s: dict, now: datetime) -> str:
+    a, b = s["from"].astimezone(TZ), s["to"].astimezone(TZ)
+    return slot_label("uz", a, b) if a.year == now.astimezone(TZ).year else f"{a:%d.%m.%Y %H:%M}–{b:%H:%M}"
+
+
+def _answer(w: W, slots: list[dict], now: datetime) -> str:
+    """Mos slot bo'lmaganda Uzum nima javob bergani va nega olinmayotgani."""
+    free = sorted((s for s in slots if s["from"] and s["to"] and s["from"] > now and _free(s)), key=lambda s: s["from"])
+    if not free:
+        return "Uzum javob berdi: hozir bu nakladnoy uchun bo'sh slot yo'q"
+
+    def day(s):
+        return s["from"].astimezone(TZ).date()
+    inside = [s for s in free if w.date_from <= day(s) <= w.date_to]
+    if inside:
+        return f"Uzum javob berdi: tanlangan sanalarda {len(inside)} ta bo'sh slot bor, lekin soatlarga mos emas (masalan, {_when(inside[0], now)})"
+    after = [s for s in free if w.date_to < day(s) <= w.date_to + timedelta(days=NEAR_DAYS)]
+    if after:
+        return (f"Uzum javob berdi: tanlangan sanalarda bo'sh slot yo'q; eng yaqini {_when(after[0], now)} — oxirgi kundan "
+                f"{(day(after[0]) - w.date_to).days} kun keyin, sanani uzaytirsangiz band qilish mumkin")
+    before = [s for s in free if day(s) < w.date_from]
+    if before:
+        return f"Uzum javob berdi: tanlangan sanalarda bo'sh slot yo'q; Uzum ertaroq kunni beryapti: {_when(before[-1], now)}"
+    return f"Uzum javob berdi: tanlangan sanalarda va keyingi {NEAR_DAYS} kunda bo'sh slot yo'q (eng ertasi {_when(free[0], now)} — bu juda uzoq)"
+
+
+# ─── yordamchilar ───────────────────────────────────────────────────────────────
+
+def _target(w: W) -> str:
+    return f"FBO:{w.invoice_external_id}"
+
+
+def audit(db, w: W | None, action: str, status: str, actor: str, details: dict | None = None, error: str | None = None, user_id: int | None = None) -> None:
+    db.add(D.Audit(user_id=w.user_id if w else user_id, watch_id=w.id if w else None, action=action, status=status, actor=(actor or "watcher")[:200],
+                   details={**({"target": _target(w)} if w else {}), **(details or {})}, error=(error or None) and error[:500]))
+
+
+def emit(db, user_id: int, type_: str, payload: dict, dedupe: str) -> bool:
+    """Xabar navbatiga yozish (bitta dedupe kaliti — bitta xabar) va yuboruvchini darhol uyg'otish."""
+    if db.scalar(select(D.Event.id).where(D.Event.dedupe_key == dedupe[:160]).limit(1)) is not None:
+        return False
+    try:
+        with db.begin_nested():
+            db.add(D.Event(user_id=user_id, type=type_, payload=payload, dedupe_key=dedupe[:160]))
+    except IntegrityError:
+        return False
+    wake.set()
+    return True
+
+
+def _notify(db, w: W, shop: D.Shop, type_: str, dedupe: str, **extra) -> None:
+    emit(db, w.user_id, type_, {"watchId": w.id, "shop": shop.name, "shopId": shop.id, "invoice": w.invoice_number, **extra}, f"tsw:{w.id}:{dedupe}")
+
+
+def writes_enabled(db) -> bool:
+    return bool(D.cfg(db).get("writesEnabled"))
+
+
+def _codes(payload: Any) -> set[str]:
+    out: set[str] = set()
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            if k == "code" and isinstance(v, str):
+                out.add(v)
+            else:
+                out |= _codes(v)
+    elif isinstance(payload, list):
+        for x in payload:
+            out |= _codes(x)
+    return out
+
+
+def classify(e: Exception) -> tuple[str, str]:
+    """(tur, matn): cabinet | auth | forbidden | rate | not_editable | taken | rejected | error. 'error' = aniq javob yo'q (5xx / timeout)."""
+    if isinstance(e, U.CabinetNotConnected):
+        return "cabinet", "Uzum kabinet (menejer) ulanmagan"
+    if isinstance(e, U.AccessForbidden):
+        return "forbidden", (e.message or "Uzum 403")[:200]
+    if isinstance(e, U.SessionExpired):
+        return "auth", (e.message or "Uzum sessiyasi yaroqsiz")[:200]
+    if isinstance(e, U.UzumError):
+        if e.status == 429:
+            return "rate", "Uzum so'rovlar limiti (429)"
+        if e.status == 403:
+            return "forbidden", (e.message or "Uzum 403")[:200]
+        if e.status == 401:
+            return "auth", (e.message or "Uzum 401")[:200]
+        codes = _codes(e.payload)
+        if e.status == 400 and "002-invoice-not-editable" in codes:
+            return "not_editable", "Invoice cannot be edited"
+        if e.status == 400 and ("cannot be reserved" in (e.message or "").lower() or any("slot" in c.lower() for c in codes)):
+            return "taken", (e.message or "Time slot cannot be reserved")[:200]
+        if e.status is not None and 400 <= e.status < 500:
+            return "rejected", (e.message or f"Uzum {e.status}")[:200]
+        return "error", (e.message or "Uzum xatosi")[:200]
+    return "error", type(e).__name__
+
+
+def api_error(e: Exception) -> ServiceError:
+    kind, msg = classify(e)
+    if kind == "forbidden":
+        return ServiceError("UZUM_FORBIDDEN", msg)
+    if kind == "cabinet":
+        return ServiceError("MANAGER_REQUIRED", msg)
+    if kind == "rate":
+        return ServiceError("UZUM_RATE_LIMIT", "Uzum so'rovlar limiti — birozdan keyin qayta urinib ko'ring")
+    if kind == "auth":
+        return ServiceError("SESSION_EXPIRED", msg)
+    return ServiceError("UZUM_ERROR", msg)
+
+
+# ─── Uzum o'qishlari ────────────────────────────────────────────────────────────
+
+def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
+    """BITTA so'rov: shu nakladnoy uchun bo'sh slotlar. timeFrom = so'rov jo'natilgan paytdagi hozir + 1 soat (yoki oyna boshi)."""
+    first = window(w)[0]
+    rows = U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
+                            lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)))
+    return [s for s in (_slot(r) for r in rows) if s["from"] and s["to"]]
+
+
+def fbo_invoice(db, shop_ext: str, external_id: str) -> dict | None:
+    for page in range(INVOICE_PAGES):
+        rows = U.invoice_page(db, shop_ext, page=page, size=50)
+        for r in rows:
+            if str(r.get("id")) == str(external_id):
+                return r
+        if len(rows) < 50:
+            break
+    return None
+
+
+def inv_status(row: dict) -> str:
+    """Holat KODI invoiceStatus.value da; `status` — ko'rsatilgan matn («Yaratilgan»)."""
+    for v in (row.get("invoiceStatus"), row.get("status")):
+        if isinstance(v, dict) and v.get("value"):
+            return str(v["value"]).strip().upper()
+    for v in (row.get("invoiceStatus"), row.get("status")):
+        if isinstance(v, str) and v.strip():
+            return v.strip().upper()
+    return ""
+
+
+def reserved(row: dict) -> dict | None:
+    r = row.get("timeSlotReservation")
+    return r if isinstance(r, dict) and (r.get("status") or r.get("timeFrom") or r.get("id")) else None
+
+
+def updates(row: dict | None) -> int | None:
+    rem = (row or {}).get("remainingAmountOfUpdates")
+    return rem if isinstance(rem, int) and not isinstance(rem, bool) else None
+
+
+def invoice_problem(row: dict | None) -> str | None:
+    if row is None:
+        return "INVOICE_NOT_FOUND"
+    if reserved(row):
+        return "ALREADY_RESERVED"
+    if inv_status(row) != "CREATED":
+        return "NOT_CREATED"
+    rem = updates(row)
+    if rem is None or rem <= 0:
+        return "NO_UPDATES_LEFT"
+    return None
+
+
+def reserved_start(row: dict | None) -> datetime | None:
+    r = reserved(row or {})
+    if not r or str(r.get("status") or "RESERVED").upper() != "RESERVED":
+        return None
+    return parse_ts(r.get("timeFrom"))
+
+
+def _seek_problem(w: W, row: dict | None) -> str | None:
+    if row is None:
+        return "INVOICE_NOT_FOUND"
+    if inv_status(row) != "CREATED":
+        return "NOT_CREATED"
+    if not _same(reserved_start(row), w.booked_from):
+        return "CHANGED"
+    rem = updates(row)
+    if rem is None or rem <= 0:
+        return "NO_UPDATES_LEFT"
+    return None
+
+
+# ─── holat o'zgarishlari ────────────────────────────────────────────────────────
+
+def _stop(db, w: W, shop: D.Shop, code: str, now: datetime, detail: str | None = None) -> None:
+    w.status, w.stop_code = ("EXPIRED" if code == "EXPIRED" else "CANCELED" if code == "CANCELED" else "STOPPED"), code
+    w.stop_message = (STOP.get(code, code) + (f" ({detail})" if detail else ""))[:500]
+    w.next_check_at, w.updated_at = None, now
+    _log(w, "stop", w.stop_message, now)
+    if code != "CANCELED":
+        _notify(db, w, shop, "TIMESLOT_EXPIRED" if code == "EXPIRED" else "TIMESLOT_STOPPED", "stop", code=code, detail=detail)
+
+
+def fbo_base(c: dict) -> int:
+    return max(3, min(120, int(c.get("fboIntervalSeconds") or 5)))
+
+
+def _interval(w: W, c: dict) -> timedelta:
+    """Har kuzatuvga qat'iy ±20 % tarqalish, hech qachon < 3 s."""
+    return timedelta(seconds=max(FBO_MIN_SECONDS, round(fbo_base(c) * (1 + FBO_SPREAD * (((w.id or 0) * 37) % 41 - 20) / 20), 2)))
+
+
+_slow = {"f": 1.0}                                                # bitta umumiy sessiya: 429 hamma tekshiruvlarni sekinlashtiradi
+_refused: dict[int, dict[int, datetime]] = {}                     # watch → {slot ms: qachongacha chetda}
+
+
+def _speed(rate: bool) -> float:
+    f = _slow["f"]
+    _slow["f"] = min(RATE_MAX_SLOW, f * RATE_SLOWER) if rate else max(1.0, f * RATE_EASE)
+    return _slow["f"]
+
+
+def _after(d: timedelta) -> str:
+    s = max(1, round(d.total_seconds()))
+    return f"{s} soniyadan" if s < 90 else f"{round(s / 60)} daqiqadan"
+
+
+def _backoff(w: W, c: dict, now: datetime, msg: str, kind: str = "error") -> None:
+    w.failures = (w.failures or 0) + 1
+    cap = MAX_RATE_BACKOFF if kind == "rate" else MAX_BACKOFF
+    w.next_check_at = now + min(_interval(w, c) * (2 ** min(w.failures, 8)), cap)
+    if kind == "rate":
+        w.last_error = msg[:300] if w.failures >= RATE_WARN else None
+        _log(w, "wait", f"Uzum so'rovlarni bir zum chekladi (429) — {_after(w.next_check_at - now)} keyin o'zi davom etadi", now)
+        return
+    w.last_error = msg[:300]
+    _log(w, "error", msg, now)
+
+
+def _forbidden(db, w: W, shop: D.Shop, c: dict, now: datetime, msg: str) -> str:
+    w.forbidden_count = (w.forbidden_count or 0) + 1
+    if w.forbidden_count >= FORBIDDEN_STOP:
+        if seeking(w):
+            _seek_end(w, "FBO_FORBIDDEN", now)
+            return "seek_end"
+        _stop(db, w, shop, "FBO_FORBIDDEN", now)
+        return "stopped"
+    _backoff(w, c, now, msg)
+    return "error"
+
+
+def consent_valid(db, w: W) -> bool:
+    """Rozilik amalda: egasi bloklanmagan va obunasi faol."""
+    if not w.consent_at:
+        return False
+    return BL.limits(db, db.get(D.User, w.user_id)) is not None
+
+
+def _seek_start(w: W, row: dict, now: datetime) -> None:
+    rem = updates(row)
+    w.updates_left = rem
+    if rem is None or rem <= 0 or w.booked_from is None or aware(w.booked_from) - now < SEEK_MIN_LEAD or window(w)[1] <= now:
+        return
+    w.seek_earlier, w.earlier_slots, w.earlier_notified_key, w.seek_stop_code = True, None, None, None
+    w.failures, w.forbidden_count, w.last_error = 0, 0, None
+    w.next_check_at = now + timedelta(seconds=FBO_MIN_SECONDS)
+    _log(w, "seek", f"Ertaroq slot qidirilmoqda — topilsa xabar beriladi, ko'chirish faqat tasdiq bilan (o'zgartirish imkoniyati: {rem})", now)
+
+
+def _seek_end(w: W, code: str, now: datetime, detail: str | None = None) -> None:
+    w.seek_earlier, w.earlier_slots, w.next_check_at, w.seek_stop_code, w.updated_at = False, None, None, code, now
+    _log(w, "seekStop", SEEK_STOP.get(code, code) + (f" ({detail})" if detail else ""), now)
+
+
+def _finish(db, w: W, b: B, shop: D.Shop, now: datetime, start, end, ref: str | None, row: dict | None) -> None:
+    b.status, b.confirmed, b.uzum_ref, b.finished_at = "BOOKED", True, ref, now
+    w.status, w.booked_from, w.booked_to, w.booked_at = "BOOKED", start, end, now
+    w.next_check_at, w.stop_code, w.stop_message, w.updated_at = None, None, None, now
+    _log(w, "booked", f"Band qilindi: {slot_label('uz', start, end)}", now)
+    audit(db, w, "TIMESLOT_BOOK", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "uzumRef": ref, "trigger": b.trigger})
+    _notify(db, w, shop, "TIMESLOT_BOOKED", "booked", slotFrom=iso(start), slotTo=iso(end), trigger=b.trigger)
+    if row is not None:
+        _seek_start(w, row, now)
+
+
+def _release(b: B, code: str | None, err: str | None, now: datetime) -> None:
+    """Toza muvaffaqiyatsizlik (Uzum hech narsa qo'llamadi): himoyalar bo'shatiladi."""
+    b.status, b.error_code, b.error, b.finished_at = "FAILED", code, (err or "")[:500] or None, now
+    b.watch_guard = b.target_guard = None
+
+
+# ─── band qilish ────────────────────────────────────────────────────────────────
+
+def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dict, now: datetime | None = None) -> str:
+    """JUST o'qilgan slot uchun bitta urinish. -> booked | stopped | duplicate | retry | taken | unconfirmed. Chaqiruvchi ruxsatlarni tekshirgan. Commit qiladi."""
+    now = now or _now()
+    target = _target(w)
+    if db.scalar(select(B.id).where(B.shop_id == w.shop_id, B.target == target, B.status.in_(HELD), B.trigger != "MOVE").limit(1)) is not None:
+        _stop(db, w, shop, "ALREADY_RESERVED", now)
+        db.commit()
+        return "stopped"
+    try:                                                              # qayta o'qish: CREATED, o'zgartirish qolgan, bron yo'q
+        row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+    except Exception as e:  # noqa: BLE001
+        kind, msg = classify(e)
+        out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "retry")
+        db.commit()
+        return "stopped" if out == "stopped" else "retry"
+    problem = invoice_problem(row)
+    if problem:
+        _stop(db, w, shop, problem, now)
+        db.commit()
+        return "stopped"
+    stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
+    stock_id = str(stock["id"]) if stock.get("id") is not None else w.stock_id
+    if not stock_id:
+        _stop(db, w, shop, "INVOICE_NOT_FOUND", now, "stockId")
+        db.commit()
+        return "stopped"
+    w.stock_id, w.pool_source = stock_id, stock.get("poolSource") or w.pool_source or "FULLFILMENT"
+    paid = BL.charge(db, w.user_id, f"Surish: nakladnoy №{w.invoice_number or w.invoice_external_id}")
+    if paid is None:                                                  # balans yetmaydi: Uzum'ga hech narsa yuborilmaydi
+        db.rollback()
+        return "nomoney"
+    b = B(watch_id=w.id, user_id=w.user_id, shop_id=w.shop_id, target=target, watch_guard=f"w:{w.id}", target_guard=f"{w.shop_id}:{target}",
+          slot_from=slot["from"], slot_to=slot["to"], trigger=trigger, status="PENDING", actor=actor[:200], created_at=now, price=paid)
+    db.add(b)
+    w.status, w.updated_at = "BOOKING", now
+    try:
+        db.commit()                                                   # himoya qatori (va yechilgan pul) Uzum'ga yozishdan OLDIN mavjud
+    except IntegrityError:
+        db.rollback()
+        log.info("kuzatuv %s: band qilish allaqachon jarayonda / bajarilgan — hech narsa yuborilmadi", w.id)
+        return "duplicate"
+    try:
+        U.time_slot_set(db, shop.external_id, w.invoice_external_id, stock_id, w.pool_source, ms(slot["from"]))
+    except Exception as e:  # noqa: BLE001
+        return _book_failed(db, w, b, shop, slot, e, c, now)
+    try:                                                              # 200 ga ishonilmaydi — nakladnoy qayta o'qiladi
+        row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+    except Exception as e:  # noqa: BLE001
+        return _unconfirmed(db, w, b, shop, now, classify(e)[1])
+    r = reserved(row or {})
+    if not r or str(r.get("status") or "RESERVED").upper() != "RESERVED":
+        return _unconfirmed(db, w, b, shop, now, "qayta o'qishda bron ko'rinmadi")
+    _finish(db, w, b, shop, now, parse_ts(r.get("timeFrom")) or slot["from"], parse_ts(r.get("timeTo")) or slot["to"],
+            str(r["id"]) if r.get("id") is not None else None, row)
+    db.commit()
+    return "booked"
+
+
+def _unconfirmed(db, w: W, b: B, shop: D.Shop, now: datetime, why: str) -> str:
+    b.status, b.error_code, b.error, b.finished_at = "UNCONFIRMED", "UNCONFIRMED", why[:500], now     # himoyalar qoladi: qayta urinilmaydi
+    audit(db, w, "TIMESLOT_BOOK", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "trigger": b.trigger}, f"UNCONFIRMED: {why}")
+    _stop(db, w, shop, "UNCONFIRMED", now, why)
+    db.commit()
+    return "unconfirmed"
+
+
+def _book_failed(db, w: W, b: B, shop: D.Shop, slot: dict, e: Exception, c: dict, now: datetime) -> str:
+    kind, msg = classify(e)
+
+    def aud():
+        audit(db, w, "TIMESLOT_BOOK", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "trigger": b.trigger, "kind": kind}, msg)
+    if kind == "error":                                               # aniq javob yo'q: faqat qayta o'qish aytadi
+        try:
+            row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+        except Exception as e2:  # noqa: BLE001
+            return _unconfirmed(db, w, b, shop, now, f"{msg}; {classify(e2)[1]}")
+        r = reserved(row or {})
+        if r and str(r.get("status") or "RESERVED").upper() == "RESERVED":
+            _finish(db, w, b, shop, now, parse_ts(r.get("timeFrom")) or b.slot_from, parse_ts(r.get("timeTo")) or b.slot_to,
+                    str(r["id"]) if r.get("id") is not None else None, row)
+            db.commit()
+            return "booked"
+        if row is not None and invoice_problem(row) is None:          # tegilmagani tasdiqlandi → keyinroq yana urinish mumkin
+            _release(b, "UZUM_ERROR", msg, now)
+            BL.refund(db, b)
+            aud()
+            w.status = "ACTIVE"
+            _backoff(w, c, now, msg)
+            db.commit()
+            return "retry"
+        return _unconfirmed(db, w, b, shop, now, msg)
+    _release(b, kind.upper(), msg, now)
+    BL.refund(db, b)                                                  # slot olinmadi → pul darhol qaytadi
+    aud()
+    if kind == "not_editable":
+        _stop(db, w, shop, "NOT_EDITABLE", now)
+        out = "stopped"
+    elif kind == "taken":                                             # faqat shu slot 2 daqiqaga chetga; kuzatuv davom etadi
+        _refused.setdefault(w.id, {})[ms(slot["from"])] = now + REFUSED_FOR
+        w.status, w.next_check_at, w.notified_key = "ACTIVE", now + timedelta(seconds=FBO_MIN_SECONDS), None
+        _log(w, "taken", f"Uzum bu slotni bermadi ({slot_label('uz', slot['from'], slot['to'])}) — boshqa sotuvchi olib ulgurgan. Kuzatuv davom etadi", now)
+        out = "taken"
+    elif kind == "forbidden":
+        w.status = "ACTIVE"
+        out = "stopped" if _forbidden(db, w, shop, c, now, msg) == "stopped" else "retry"
+    elif kind in ("rate", "auth", "cabinet"):
+        w.status = "ACTIVE"
+        _backoff(w, c, now, msg, kind)
+        out = "retry"
+    else:
+        _stop(db, w, shop, "REJECTED", now, msg)
+        out = "stopped"
+    db.commit()
+    return out
+
+
+# ─── ko'chirish (faqat inson bosganda) ──────────────────────────────────────────
+
+def move(db, w: W, shop: D.Shop, want: datetime, *, actor: str, now: datetime | None = None) -> str:
+    """-> moved | stopped | duplicate | retry | rejected | unconfirmed. ServiceError: SLOT_GONE va Uzum o'qish xatolari. Commit qiladi."""
+    now = now or _now()
+    old_from, old_to = aware(w.booked_from), aware(w.booked_to)
+    try:
+        row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from None
+    problem = _seek_problem(w, row)
+    if problem:
+        _seek_end(w, problem, now)
+        audit(db, w, "TIMESLOT_MOVE", "skipped", actor, {"slotFrom": iso(want), "previousFrom": iso(old_from), "code": problem})
+        db.commit()
+        return "stopped"
+    w.updates_left = updates(row)
+    try:
+        slots = poll(db, w, shop, now)
+    except Exception as e:  # noqa: BLE001
+        db.commit()
+        raise api_error(e) from None
+    slot = next((s for s in slots if _same(s["from"], want) and (matches(w, s["from"], s["to"], now) or near(w, s["from"], s["to"], now))
+                 and s["from"] < old_from and _free(s)), None)
+    if slot is None:
+        db.commit()
+        raise ServiceError("SLOT_GONE", "Bu slot endi bo'sh emas yoki hozirgi slotdan erta emas")
+    stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
+    stock_id = str(stock["id"]) if stock.get("id") is not None else w.stock_id
+    if not stock_id:
+        db.commit()
+        raise ServiceError("INVOICE_NOT_FOUND", "Nakladnoy ombori (stockId) topilmadi")
+    target, mark = _target(w), ms(old_from)
+    b = B(watch_id=w.id, user_id=w.user_id, shop_id=w.shop_id, target=target, watch_guard=f"m:{w.id}:{mark}", target_guard=f"{w.shop_id}:{target}:m{mark}",
+          slot_from=slot["from"], slot_to=slot["to"], trigger="MOVE", status="PENDING", actor=actor[:200], created_at=now)
+    db.add(b)
+    w.stock_id, w.updated_at = stock_id, now
+    try:
+        db.commit()                                                   # har band qilingan slot uchun bitta ko'chirish
+    except IntegrityError:
+        db.rollback()
+        return "duplicate"
+    try:
+        U.time_slot_set(db, shop.external_id, w.invoice_external_id, stock_id, w.pool_source or "FULLFILMENT", ms(slot["from"]))
+    except Exception as e:  # noqa: BLE001
+        return _move_failed(db, w, b, shop, slot, e, now, old_from, old_to)
+    try:
+        row2 = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+    except Exception as e:  # noqa: BLE001
+        return _move_unconfirmed(db, w, b, now, classify(e)[1])
+    return _move_check(db, w, b, shop, slot, row2, now, old_from, old_to) or _move_unconfirmed(db, w, b, now, "qayta o'qishda yangi slot ko'rinmadi")
+
+
+def _move_check(db, w: W, b: B, shop: D.Shop, slot: dict, row: dict | None, now: datetime, old_from, old_to) -> str | None:
+    start = reserved_start(row)
+    if not _same(start, slot["from"]):                                # bron YANGI slotga teng bo'lsagina «ko'chirildi»
+        return None
+    r = reserved(row) or {}
+    end = parse_ts(r.get("timeTo")) or slot["to"]
+    b.status, b.confirmed, b.uzum_ref, b.finished_at = "BOOKED", True, str(r["id"]) if r.get("id") is not None else None, now
+    w.booked_from, w.booked_to, w.booked_at, w.updated_at = start, end, now, now
+    w.earlier_slots, w.earlier_notified_key = None, None
+    _log(w, "moved", f"Ko'chirildi: {slot_label('uz', start, end)} (avval: {slot_label('uz', old_from, old_to)})", now)
+    audit(db, w, "TIMESLOT_MOVE", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "previousFrom": iso(old_from), "previousTo": iso(old_to)})
+    _notify(db, w, shop, "TIMESLOT_BOOKED", f"moved:{ms(start)}", slotFrom=iso(start), slotTo=iso(end), movedFrom=iso(old_from), movedTo=iso(old_to))
+    rem = updates(row)
+    w.updates_left = rem
+    if rem is None or rem <= 0:
+        _seek_end(w, "NO_UPDATES_LEFT", now)
+    elif start - now < SEEK_MIN_LEAD:
+        _seek_end(w, "TOO_LATE", now)
+    else:
+        w.next_check_at = now + timedelta(seconds=FBO_MIN_SECONDS)
+    db.commit()
+    return "moved"
+
+
+def _move_unconfirmed(db, w: W, b: B, now: datetime, why: str) -> str:
+    b.status, b.error_code, b.error, b.finished_at = "UNCONFIRMED", "UNCONFIRMED", why[:500], now
+    audit(db, w, "TIMESLOT_MOVE", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from)}, f"UNCONFIRMED: {why}")
+    _seek_end(w, "UNCONFIRMED", now, why)
+    db.commit()
+    return "unconfirmed"
+
+
+def _move_failed(db, w: W, b: B, shop: D.Shop, slot: dict, e: Exception, now: datetime, old_from, old_to) -> str:
+    kind, msg = classify(e)
+    if kind == "error":
+        try:
+            row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+        except Exception as e2:  # noqa: BLE001
+            return _move_unconfirmed(db, w, b, now, f"{msg}; {classify(e2)[1]}")
+        moved = _move_check(db, w, b, shop, slot, row, now, old_from, old_to)
+        if moved:
+            return moved
+        if row is None or _seek_problem(w, row) is not None:
+            return _move_unconfirmed(db, w, b, now, msg)
+    _release(b, kind.upper(), msg, now)
+    audit(db, w, "TIMESLOT_MOVE", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "kind": kind}, msg)
+    _log(w, "error", f"Ko'chirilmadi: {msg}", now)
+    if kind == "not_editable":
+        _seek_end(w, "NOT_EDITABLE", now)
+        out = "stopped"
+    elif kind in ("error", "rate", "auth", "cabinet", "forbidden"):
+        out = "retry"
+    else:
+        out = "rejected"
+    db.commit()
+    return out
+
+
+# ─── bitta tekshiruv ────────────────────────────────────────────────────────────
+
+def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
+    """-> expired | skipped | none | near | found | booked | taken | stopped | error | retry | duplicate | unconfirmed | earlier | seek_end. Commit qiladi."""
+    c = c or D.cfg(db)
+    now = now or _now()
+    shop = db.get(D.Shop, w.shop_id)
+    seek = seeking(w)
+    if (w.status != "ACTIVE" and not seek) or shop is None:
+        return "skipped"
+    if seek and (window(w)[1] + timedelta(days=NEAR_DAYS) <= now or w.booked_from is None or aware(w.booked_from) - now < SEEK_MIN_LEAD):
+        _seek_end(w, "TOO_LATE" if w.booked_from is not None and aware(w.booked_from) - now < SEEK_MIN_LEAD else "WINDOW_ENDED", now)
+        db.commit()
+        return "seek_end"
+    if not seek and window(w)[1] <= now:
+        _stop(db, w, shop, "EXPIRED", now)
+        db.commit()
+        return "expired"
+    user = db.get(D.User, w.user_id)
+    lim = BL.limits(db, user)
+    if lim is None:                                                   # obuna tugagan: kutadi, hech qachon jimgina to'xtamaydi
+        w.next_check_at, w.last_error = now + timedelta(minutes=30), "Foydalanuvchi bloklangan — kuzatuv to'xtab turibdi"
+        db.commit()
+        return "skipped"
+    w.checks, w.last_checked_at, w.updated_at = (w.checks or 0) + 1, now, now
+    try:
+        slots = poll(db, w, shop, now)
+    except Exception as e:  # noqa: BLE001
+        kind, msg = classify(e)
+        out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "error")
+        if kind == "rate":
+            _speed(True)
+        if kind in ("auth", "cabinet") and (w.failures or 0) >= DOWN_AFTER:
+            emit(db, w.user_id, "TIMESLOT_INACTIVE", {"watchId": w.id, "shop": shop.name, "invoice": w.invoice_number, "code": kind.upper()},
+                 f"tsdown:{shop.id}:{now.astimezone(TZ):%Y-%m-%d}")
+            emit(db, 0, "ADMIN_SESSION_DOWN", {"reason": msg}, f"admdown:{now.astimezone(TZ):%Y-%m-%d}")
+            if kind == "auth":
+                U.mark_dead(db, msg)
+        db.commit()
+        return out
+    w.failures, w.forbidden_count, w.last_error = 0, 0, None
+    w.next_check_at = now + _interval(w, c) * _speed(False)
+    if seek:
+        return _earlier(db, w, shop, slots, c, now)
+    ref = _refused.get(w.id)
+    if ref:
+        for k in [k for k, until in ref.items() if until <= now]:
+            del ref[k]
+    free = _dedupe([s for s in slots if _free(s) and not (ref and ms(s["from"]) in ref)])
+    good = [s for s in free if matches(w, s["from"], s["to"], now)]
+    w.found_slots = [_out(s) for s in good[:MAX_FOUND]]
+    writes = writes_enabled(db)
+    if not good:
+        _log(w, "check", _answer(w, slots, now), now)
+        if w.notified_key and (w.found_at is None or now - aware(w.found_at) >= REANNOUNCE):
+            w.notified_key = None                                     # uzoq yo'q bo'lib qaytgan slot — yana yangilik
+        nears = [s for s in free if near(w, s["from"], s["to"], now)]
+        if not nears:
+            db.commit()
+            return "none"
+        first, key = nears[0], f"{ms(nears[0]['from'])}"
+        if w.near_notified_key != key:                                # near slot faqat SO'RALADI, BOOK rejimida ham o'zi band qilinmaydi
+            w.near_notified_key = key
+            _log(w, "found", f"Sanalardan keyingi bo'sh slot: {slot_label('uz', first['from'], first['to'])} — so'raldi", now)
+            _notify(db, w, shop, "TIMESLOT_FOUND", f"near:{key}:{int(now.timestamp() // 600)}", near=True, slotFrom=iso(first["from"]), slotTo=iso(first["to"]),
+                    count=len(nears), slots=[_out(s) for s in nears[:MSG_SLOTS]], canBook=writes, dateFrom=w.date_from.isoformat(), dateTo=w.date_to.isoformat(),
+                    timeFrom=w.time_from, timeTo=w.time_to, daysAfter=(first["from"].astimezone(TZ).date() - w.date_to).days)
+        db.commit()
+        return "near"
+    first = good[0]
+    w.found_at = now
+    allowed = BL.booking_allowed(db, user, lim)
+    if w.mode == "BOOK" and writes and w.consent_at and allowed:
+        _log(w, "found", f"Mos slot: {slot_label('uz', first['from'], first['to'])} — band qilinmoqda", now)
+        db.commit()
+        return book(db, w, shop, first, trigger="AUTO", actor=w.consent_by or "watcher", c=c, now=now)
+    key = f"{ms(first['from'])}"
+    if w.notified_key != key:                                         # bitta eng erta slot uchun bir marta
+        w.notified_key = key
+        why = None if w.mode == "WATCH" else ("writes" if not writes else "limit" if not allowed else "consent")
+        _log(w, "found", f"Bo'sh slot: {slot_label('uz', first['from'], first['to'])}", now)
+        _notify(db, w, shop, "TIMESLOT_FOUND", f"found:{key}:{int(now.timestamp() // 600)}", slotFrom=iso(first["from"]), slotTo=iso(first["to"]), count=len(good),
+                slots=[_out(s) for s in good[:MSG_SLOTS]], canBook=writes, notBookedReason=why)
+    db.commit()
+    return "found"
+
+
+def _earlier(db, w: W, shop: D.Shop, slots: list[dict], c: dict, now: datetime) -> str:
+    """Ertaroq qidirayotgan kuzatuv: oyna ichidagi (bo'lmasa near) va band qilingan slotdan QAT'IY oldin boshlanadigan slotlar faqat TAKLIF qilinadi."""
+    booked = aware(w.booked_from)
+    free = _dedupe([s for s in slots if _free(s) and s["from"] < booked])
+    good = [s for s in free if matches(w, s["from"], s["to"], now)] or [s for s in free if near(w, s["from"], s["to"], now)]
+    w.earlier_slots = [_out(s) for s in good[:MAX_FOUND]]
+    if not good:
+        if w.earlier_notified_key and (w.found_at is None or now - aware(w.found_at) >= REANNOUNCE):
+            w.earlier_notified_key = None
+        db.commit()
+        return "none"
+    w.found_at = now
+    first, key = good[0], f"{ms(good[0]['from'])}"
+    if w.earlier_notified_key == key:
+        db.commit()
+        return "earlier"
+    try:                                                              # faqat yangilik bo'lganda yana bir o'qish
+        row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+    except Exception as e:  # noqa: BLE001
+        kind, msg = classify(e)
+        out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "error")
+        db.commit()
+        return out
+    problem = _seek_problem(w, row)
+    if problem:
+        _seek_end(w, problem, now)
+        db.commit()
+        return "seek_end"
+    w.updates_left, w.earlier_notified_key = updates(row), key
+    _log(w, "earlier", f"Ertaroq bo'sh slot: {slot_label('uz', first['from'], first['to'])} (hozirgi: {slot_label('uz', w.booked_from, w.booked_to)})", now)
+    _notify(db, w, shop, "TIMESLOT_EARLIER", f"earlier:{key}:{int(now.timestamp() // 600)}", slotFrom=iso(first["from"]), slotTo=iso(first["to"]),
+            bookedFrom=iso(w.booked_from), bookedTo=iso(w.booked_to), count=len(good), updatesLeft=w.updates_left,
+            slots=[_out(s) for s in good[:MSG_SLOTS]], canMove=writes_enabled(db))
+    db.commit()
+    return "earlier"
+
+
+# ─── qulflar va navbat ──────────────────────────────────────────────────────────
+
+_locks: dict[int, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _lock(wid: int) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(wid, threading.Lock())
+
+
+def due_ids(db, now: datetime, limit: int = 20) -> list[int]:
+    q = select(W.id).where((W.status == "ACTIVE") | ((W.status == "BOOKED") & W.seek_earlier.is_(True)),
+                           (W.next_check_at.is_(None)) | (W.next_check_at <= now)).order_by(W.next_check_at.is_(None).desc(), W.next_check_at, W.id)
+    return list(db.scalars(q.limit(limit)))
+
+
+def check_one(db, wid: int, c: dict, now: datetime | None = None) -> str | None:
+    """Bitta kuzatuv o'z qulfi ostida. Hech qachon xato otmaydi: bitta kuzatuv boshqalarni to'xtatmaydi."""
+    lk = _lock(wid)
+    if not lk.acquire(blocking=False):
+        return None
+    t = now or _now()
+    try:
+        w = db.get(W, wid, populate_existing=True)
+        if w is None or not (w.status == "ACTIVE" or seeking(w)):
+            return None
+        return check(db, w, c, t)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        log.warning("kuzatuv %s tekshiruvi yiqildi: %s", wid, type(exc).__name__, exc_info=True)
+        try:
+            w = db.get(W, wid)
+            if w is not None and (w.status == "ACTIVE" or seeking(w)):
+                _backoff(w, c, t, type(exc).__name__)
+                db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        return "error"
+    finally:
+        lk.release()
+
+
+# ─── foydalanuvchi amallari (bot / admin) ───────────────────────────────────────
+
+def parse_window(df: date, dt: date, tf: str, tt: str, now: datetime) -> tuple[date, date, str, str]:
+    if not _HHMM.match(tf) or not _HHMM.match(tt) or tf >= tt:
+        raise ServiceError("BAD_INPUT", "Soat oralig'i: HH:MM, boshlanishi tugashidan oldin")
+    today = now.astimezone(TZ).date()
+    if dt < df or dt < today or (dt - df).days > MAX_RANGE_DAYS:
+        raise ServiceError("BAD_RANGE", f"Sana oralig'i noto'g'ri (bugundan boshlab, ≤ {MAX_RANGE_DAYS} kun)")
+    df = max(df, today)
+    hh, mm = map(int, tt.split(":"))
+    if datetime.combine(dt, time(hh, mm), TZ) <= now:
+        raise ServiceError("BAD_RANGE", "Tanlangan oraliq allaqachon o'tib ketgan")
+    return df, dt, tf, tt
+
+
+def active_count(db, user_id: int) -> int:
+    from sqlalchemy import func
+    return db.scalar(select(func.count()).select_from(W).where(W.user_id == user_id, W.status.in_(OPEN))) or 0
+
+
+def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: date, dt: date, tf: str, tt: str, mode: str, *,
+                 actor: str, consent: bool = False, auto: bool = False) -> W:
+    c = D.cfg(db)
+    if not c.get("enabled", True):
+        raise ServiceError("FEATURE_DISABLED", "Taymslot kuzatuvchi vaqtincha o'chirilgan")
+    if shop.user_id != user.id or not shop.is_active:
+        raise ServiceError("SHOP_FORBIDDEN", "Bu do'konga ruxsat yo'q")
+    lim = BL.limits(db, user)
+    if lim is None:
+        raise ServiceError("PLAN_REQUIRED", "Xizmat siz uchun yopiq")
+    if not BL.can_pay(db, user):
+        raise ServiceError("NO_MONEY", "Balans yetarli emas")
+    mode = (mode or "WATCH").upper()
+    if mode not in ("WATCH", "BOOK"):
+        raise ServiceError("BAD_INPUT", "Rejim: WATCH yoki BOOK")
+    if mode == "BOOK" and not consent:
+        raise ServiceError("CONSENT_REQUIRED", "Avtomatik band qilish uchun rozilik kerak")
+    now = _now()
+    df, dt, tf, tt = parse_window(df, dt, tf, tt, now)
+    cap = int(lim.get("max_watches") or 0)
+    if cap > 0 and active_count(db, user.id) >= cap:
+        raise ServiceError("PLAN_LIMIT", f"Faol kuzatuvlar limiti: {cap}")
+    ext = str(invoice_external_id)
+    if db.scalar(select(W.id).where(W.shop_id == shop.id, W.status.in_(OPEN), W.invoice_external_id == ext).limit(1)) is not None:
+        raise ServiceError("WATCH_EXISTS", "Bu nakladnoy uchun faol kuzatuv bor")
+    try:
+        row = fbo_invoice(db, shop.external_id, ext)                  # jonli tekshiruv: sloti bor aktni kuzatmaymiz
+    except Exception as e:  # noqa: BLE001
+        raise api_error(e) from None
+    problem = invoice_problem(row)
+    if problem:
+        raise ServiceError(problem, STOP[problem].split(" Kuzatuv")[0])
+    stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
+    w = W(user_id=user.id, shop_id=shop.id, invoice_external_id=ext, invoice_number=str(row.get("invoiceNumber") or ext),
+          stock_id=str(stock["id"]) if stock.get("id") is not None else None, stock_title=stock.get("title"), pool_source=stock.get("poolSource") or "FULLFILMENT",
+          date_from=df, date_to=dt, time_from=tf, time_to=tt, mode=mode, idempotency_key=str(uuid.uuid4()), status="ACTIVE",
+          checks=0, failures=0, forbidden_count=0, created_by=actor[:200], created_at=now, updated_at=now, next_check_at=now)
+    if mode == "BOOK":
+        w.consent_at, w.consent_by = now, actor[:200]
+    db.add(w)
+    db.flush()
+    _log(w, "created", ("Avtomatik kuzatuv yaratildi" if auto else "Kuzatuv yaratildi") + (" (topilsa band qilish, rozilik berilgan)" if mode == "BOOK" else " (faqat xabar berish)"), now)
+    audit(db, w, "TIMESLOT_AUTO_WATCH" if auto else "TIMESLOT_WATCH_CREATE", "success", actor,
+          {"mode": mode, "dateFrom": df.isoformat(), "dateTo": dt.isoformat(), "timeFrom": tf, "timeTo": tt})
+    db.commit()
+    return w
+
+
+def stop_watch(db, w: W, actor: str, code: str = "CANCELED") -> W:
+    """Hech narsa o'chirilmaydi va Uzum'ga hech narsa yuborilmaydi. Ertaroq qidirilayotgan kuzatuvda faqat qidiruv to'xtaydi, bron qoladi."""
+    if seeking(w):
+        return stop_seeking(db, w, actor)
+    if w.status == "BOOKING":
+        raise ServiceError("BOOKING_IN_PROGRESS", "Band qilish jarayonda — natijani kuting")
+    if w.status != "ACTIVE":
+        raise ServiceError("NOT_ACTIVE", "Kuzatuv faol emas")
+    _stop(db, w, db.get(D.Shop, w.shop_id), code, _now())
+    audit(db, w, "TIMESLOT_WATCH_STOP", "success", actor, {"code": code})
+    db.commit()
+    return w
+
+
+def stop_seeking(db, w: W, actor: str) -> W:
+    if not seeking(w):
+        raise ServiceError("NOT_SEEKING", "Bu kuzatuv ertaroq slot qidirmayapti")
+    _seek_end(w, "DECLINED", _now())
+    audit(db, w, "TIMESLOT_SEEK_STOP", "success", actor, {})
+    db.commit()
+    return w
+
+
+def _hold(wid: int) -> threading.Lock | None:
+    lk, end = _lock(wid), _clock.monotonic() + MOVE_LOCK_WAIT
+    while not lk.acquire(blocking=False):
+        if _clock.monotonic() >= end:
+            return None
+        _clock.sleep(0.1)
+    return lk
+
+
+def book_now(db, user: D.User, w: W, want: datetime | None, *, actor: str, is_near: bool = False) -> str:
+    """«✅ Band qilish» tugmasi (bosish = tasdiq). Slotlar yangidan o'qiladi; slot hali bo'sh va oynaga (yoki near shartiga) mos bo'lishi kerak."""
+    c = D.cfg(db)
+    if not c.get("enabled", True):
+        raise ServiceError("FEATURE_DISABLED", "Taymslot kuzatuvchi vaqtincha o'chirilgan")
+    if not writes_enabled(db):
+        raise ServiceError("WRITES_DISABLED", "Band qilish hozircha o'chirilgan")
+    lim = BL.limits(db, user)
+    if lim is None:
+        raise ServiceError("PLAN_REQUIRED", "Obuna faol emas")
+    if want is None:
+        raise ServiceError("BAD_INPUT", "Slot vaqti noto'g'ri")
+    lk = _hold(w.id)
+    if lk is None:
+        raise ServiceError("BUSY", "Kuzatuv hozir tekshirilmoqda — bir necha soniyadan keyin qayta bosing")
+    try:
+        db.refresh(w)
+        if w.status != "ACTIVE":
+            raise ServiceError("NOT_ACTIVE", "Kuzatuv faol emas")
+        if not BL.booking_allowed(db, user, lim):
+            raise ServiceError("NO_MONEY", "Balans yetarli emas")
+        shop, now = db.get(D.Shop, w.shop_id), _now()
+        try:
+            slots = poll(db, w, shop, now)
+        except Exception as e:  # noqa: BLE001
+            raise api_error(e) from None
+        fit = near if is_near else matches
+        slot = next((s for s in slots if _same(s["from"], want) and fit(w, s["from"], s["to"], now) and _free(s)), None)
+        if slot is None:
+            raise ServiceError("SLOT_GONE", "Bu slot endi bo'sh emas yoki oraliqdan tashqarida")
+        if is_near:
+            _log(w, "found", f"{actor} tanlangan sanalardan keyingi slotni band qilishga ruxsat berdi", now)
+        out = book(db, w, shop, slot, trigger="MANUAL", actor=actor, c=c, now=now)
+        if out == "nomoney":
+            raise ServiceError("NO_MONEY", "Balans yetarli emas")
+        if out == "taken":
+            raise ServiceError("SLOT_GONE", "Uzum bu slotni bermadi — uni boshqa sotuvchi olib ulgurgan. Kuzatuv davom etadi")
+        if out in ("retry", "duplicate"):
+            raise ServiceError(out.upper(), "Hozir band qilib bo'lmadi — birozdan keyin qayta bosing")
+        return out
+    finally:
+        lk.release()
+
+
+def move_now(db, user: D.User, w: W, want: datetime | None, *, actor: str) -> str:
+    """«⏩ Ko'chirish» (bosish = tasdiq; bu oxirgi o'zgartirish bo'lishi mumkin). Kuzatuvchi o'zi hech qachon chaqirmaydi."""
+    if not writes_enabled(db):
+        raise ServiceError("WRITES_DISABLED", "Band qilish hozircha o'chirilgan")
+    if BL.limits(db, user) is None:
+        raise ServiceError("PLAN_REQUIRED", "Obuna faol emas")
+    if want is None:
+        raise ServiceError("BAD_INPUT", "Slot vaqti noto'g'ri")
+    lk = _hold(w.id)
+    if lk is None:
+        raise ServiceError("BUSY", "Kuzatuv hozir tekshirilmoqda — bir necha soniyadan keyin qayta bosing")
+    try:
+        db.refresh(w)
+        if not seeking(w):
+            raise ServiceError("NOT_SEEKING", "Bu kuzatuv ertaroq slot qidirmayapti")
+        out = move(db, w, db.get(D.Shop, w.shop_id), want, actor=actor)
+        if out in ("retry", "duplicate"):
+            raise ServiceError(out.upper(), "Hozir ko'chirib bo'lmadi — birozdan keyin qayta bosing")
+        if out == "rejected":
+            raise ServiceError("SLOT_GONE", "Uzum bu slotni bermadi — eski slot joyida qoldi")
+        return out
+    finally:
+        lk.release()

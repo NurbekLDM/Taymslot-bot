@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taymslot — admin panel</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--text:#16181d;--mut:#6b7280;--line:#e5e7eb;--acc:#6d28d9;--acc2:#ede9fe;--ok:#15803d;--okbg:#dcfce7;--warn:#b45309;--warnbg:#fef3c7;--bad:#b91c1c;--badbg:#fee2e2}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b22;--text:#e7e9ee;--mut:#9aa3b2;--line:#2a2f3a;--acc:#a78bfa;--acc2:#2e2350;--ok:#4ade80;--okbg:#12301f;--warn:#fbbf24;--warnbg:#3a2c0b;--bad:#f87171;--badbg:#3b1616}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5;flex-wrap:wrap}
+header b{font-size:16px}nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}
+nav button{background:none;border:0;color:var(--mut);padding:7px 11px;border-radius:8px;cursor:pointer;font:inherit}
+nav button.on{background:var(--acc2);color:var(--acc);font-weight:600}
+main{max-width:1200px;margin:0 auto;padding:16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}
+.kpi .v{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}.kpi .l{color:var(--mut);font-size:12px}
+h2{font-size:16px;margin:20px 0 10px}h3{font-size:14px;margin:16px 0 8px}
+.tw{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse}th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mut);font-weight:500;font-size:12px}tr:last-child td{border-bottom:0}tr.row{cursor:pointer}tr.row:hover{background:var(--acc2)}
+td.wrap{white-space:normal;min-width:220px}.num{text-align:right;font-variant-numeric:tabular-nums}
+input,select,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:7px 9px;max-width:100%}
+textarea{width:100%;min-height:70px}
+button.b{font:inherit;background:var(--acc);color:#fff;border:0;border-radius:8px;padding:7px 12px;cursor:pointer}
+button.g{font:inherit;background:none;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer}
+button.d{font:inherit;background:var(--badbg);color:var(--bad);border:0;border-radius:8px;padding:7px 12px;cursor:pointer}
+.chip{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:var(--line)}
+.chip.ok{background:var(--okbg);color:var(--ok)}.chip.warn{background:var(--warnbg);color:var(--warn)}.chip.bad{background:var(--badbg);color:var(--bad)}
+.rowf{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.mut{color:var(--mut)}.sp{flex:1}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mut)}
+.bars{display:flex;align-items:flex-end;gap:6px;height:110px}.bars div{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:3px;font-size:10px;color:var(--mut)}
+.bars i{display:block;width:100%;background:var(--acc);border-radius:4px 4px 0 0;min-height:2px}
+#login{max-width:340px;margin:12vh auto}#login input{width:100%;margin-bottom:10px}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:9px 14px;border-radius:10px;display:none;z-index:9;max-width:90vw}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+</style>
+</head>
+<body>
+<div id="app"></div><div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s), app=$('#app');
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=n=>(Number(n)||0).toLocaleString('ru-RU').replace(/,/g,' ');
+const dt=s=>s?new Date(s).toLocaleString('ru-RU',{timeZone:'Asia/Tashkent',day:'2-digit',month:'2-digit',year:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';
+const d=s=>s?new Date(s).toLocaleDateString('ru-RU',{timeZone:'Asia/Tashkent'}):'—';
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(t._t);t._t=setTimeout(()=>t.style.display='none',3500)}
+async function api(path,body){
+  const r=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Requested-With':'taymslot'},body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin'});
+  if(r.status===401&&path!=='/api/login'){showLogin();throw new Error('auth')}
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){toast(j.detail||('Xato '+r.status));throw new Error(j.detail||r.status)}
+  return j;
+}
+const TABS=[['stats','Statistika'],['users','Foydalanuvchilar'],['watches','Kuzatuvlar'],['shops',"Do'konlar"],['payments',"To'lovlar"],['settings','Sozlamalar'],['audit','Jurnal']];
+let tab='stats',timer=null;
+function shell(inner){
+  app.innerHTML=`<header><b>🗓 Taymslot</b><nav>${TABS.map(([k,l])=>`<button class="${k===tab?'on':''}" onclick="go('${k}')">${l}</button>`).join('')}</nav><button class="g" onclick="logout()">Chiqish</button></header><main id="main">${inner||''}</main>`;
+}
+function go(t,arg){tab=t;clearInterval(timer);shell('<p class="mut">Yuklanmoqda…</p>');VIEWS[t](arg).catch(e=>{if(e.message!=='auth')$('#main').innerHTML=`<p class="mut">Xato: ${esc(e.message)}</p>`})}
+function showLogin(){
+  clearInterval(timer);
+  app.innerHTML=`<div id="login" class="card"><h2 style="margin-top:0">Taymslot — admin panel</h2><input id="l" placeholder="Login" autocomplete="username"><input id="p" type="password" placeholder="Parol" autocomplete="current-password"><button class="b" style="width:100%" onclick="doLogin()">Kirish</button></div>`;
+  $('#p').addEventListener('keydown',e=>{if(e.key==='Enter')doLogin()});
+}
+async function doLogin(){try{await api('/api/login',{login:$('#l').value,password:$('#p').value});go('stats')}catch(e){}}
+async function logout(){await api('/api/logout',{});showLogin()}
+const chip=(t,c)=>`<span class="chip ${c||''}">${esc(t)}</span>`;
+const kpi=(l,v,s)=>`<div class="card kpi"><div class="l">${l}</div><div class="v">${v}</div>${s?`<div class="l">${s}</div>`:''}</div>`;
+const ST={ACTIVE:['Qidirilmoqda','ok'],BOOKING:['Band qilinmoqda','warn'],BOOKED:['Band qilingan','ok'],STOPPED:["To'xtagan",'bad'],EXPIRED:['Muddati tugagan','warn'],CANCELED:['Bekor qilingan','']};
+const stChip=w=>w.seeking?chip('Band · ertaroq qidirilmoqda','ok'):chip((ST[w.status]||[w.status])[0],(ST[w.status]||[])[1]);
+const VIEWS={
+async stats(){
+  const s=await api('/api/stats');const mx=Math.max(1,...s.days.map(x=>x.bookings));
+  const uz=s.uzum.status==='VALID'?chip('Uzum ulangan','ok'):s.uzum.status==='NONE'?chip('Uzum ulanmagan','bad'):chip('Uzum sessiyasi tugagan','bad');
+  $('#main').innerHTML=`<div class="rowf">${uz}${s.writesEnabled?chip('Band qilish yoqilgan','ok'):chip("Band qilish O'CHIQ — faqat xabar",'warn')}${s.enabled?'':chip("Xizmat o'chirilgan",'bad')}${s.uzumMode==='fake'?chip('SOXTA Uzum rejimi','warn'):''}${s.telegram!=='live'?chip('Telegram bot ulanmagan','warn'):''}
+  <span class="sp"></span><span class="mut">Tekshiruvlar: ${money(s.workers.checked)} · oxirgi sikl: ${dt(s.workers.fastAt)}${s.workers.slow>1?' · sekinlashgan ×'+s.workers.slow:''}</span></div>
+  <div class="grid">${kpi('Foydalanuvchilar',money(s.users),`balansi bor: ${s.usersActive} · 7 kunda +${s.usersNew7}`)}${kpi("Ulangan do'konlar",money(s.shops))}${kpi('Faol kuzatuvlar',money(s.watchesActive),`ertaroq qidirilmoqda: ${s.watchesSeeking}`)}
+  ${kpi('Band qilingan (oy)',money(s.bookingsMonth),`jami: ${money(s.bookingsTotal)} · avto: ${money(s.bookingsAuto)}`)}${kpi("Tushum (oy), so'm",money(s.revenueMonth),`jami: ${money(s.revenueTotal)} · 1 surish: ${money(s.bookingPrice)}`)}${kpi("To'ldirishlar (oy)",money(s.topupsMonth),`balanslarda: ${money(s.balances)}`)}
+  ${kpi('Tasdiqlanmagan',s.unconfirmed,'kabinetda tekshirilsin')}${kpi('Yuborilmagan xabar',s.eventsFailed,'oxirgi 24 soat')}</div>
+  <h2>Band qilingan slotlar — oxirgi 14 kun</h2><div class="card"><div class="bars">${s.days.map(x=>`<div><span>${x.bookings||''}</span><i style="height:${Math.round(x.bookings/mx*80)}px"></i><span>${x.day}</span></div>`).join('')}</div></div>`;
+  timer=setInterval(()=>tab==='stats'&&VIEWS.stats().catch(()=>{}),30000);
+},
+async users(arg){
+  if(arg)return VIEWS.user(arg);
+  const q=VIEWS._q||'',f=VIEWS._f||'all';const r=await api(`/api/users?q=${encodeURIComponent(q)}&filter=${f}`);
+  $('#main').innerHTML=`<div class="rowf"><input id="q" placeholder="Ism, @username yoki Telegram ID" value="${esc(q)}" style="min-width:260px"><select id="f">${[['all','Hammasi'],['active','Balansi bor'],['expired','Balansi yo\'q'],['unlimited','Cheksiz'],['blocked','Bloklangan']].map(([k,l])=>`<option value="${k}" ${k===f?'selected':''}>${l}</option>`).join('')}</select><button class="b" onclick="VIEWS._q=$('#q').value;VIEWS._f=$('#f').value;go('users')">Qidirish</button><span class="sp"></span><span class="mut">Jami: ${r.total}</span></div>
+  <div class="tw"><table><tr><th>ID</th><th>Foydalanuvchi</th><th>Telegram ID</th><th>Holat</th><th class="num">Balans</th><th class="num">Do'kon</th><th class="num">Kuzatuv</th><th>Ro'yxatdan</th></tr>
+  ${r.items.map(u=>`<tr class="row" onclick="go('users',${u.id})"><td>${u.id}</td><td>${esc(u.name||'—')} ${u.username?'<span class="mut">@'+esc(u.username)+'</span>':''}</td><td>${u.tgId}</td>
+  <td>${u.isBlocked?chip('Bloklangan','bad'):u.isUnlimited||u.isAdmin?chip('Cheksiz','ok'):u.canPay?chip('Faol','ok'):chip('Balans yetmaydi','warn')}</td><td class="num">${money(u.balance)}</td><td class="num">${u.shops}</td><td class="num">${u.watches}</td><td>${d(u.createdAt)}</td></tr>`).join('')||'<tr><td colspan="8" class="mut">Topilmadi</td></tr>'}</table></div>`;
+  $('#q').addEventListener('keydown',e=>{if(e.key==='Enter'){VIEWS._q=$('#q').value;VIEWS._f=$('#f').value;go('users')}});
+},
+async user(id){
+  const u=await api('/api/users/'+id);
+  
+  $('#main').innerHTML=`<div class="rowf"><button class="g" onclick="go('users')">← Orqaga</button><b style="font-size:16px">${esc(u.name||'—')}</b>${u.username?'<span class="mut">@'+esc(u.username)+'</span>':''}<span class="mut">Telegram ID ${u.tgId}</span>
+  ${u.isBlocked?chip('Bloklangan','bad'):''}${u.isUnlimited?chip('Cheksiz tarif','ok'):''}${u.isAdmin?chip('Admin','ok'):''}${u.chatOk?'':chip('Botni bloklagan','warn')}</div>
+  <div class="grid">${kpi("Balans, so'm",money(u.balance))}${kpi('To\'lov',u.isUnlimited||u.isAdmin?'Cheksiz':'Har surish uchun',u.isUnlimited||u.isAdmin?'pul yechilmaydi':u.canPay?'balans yetarli':'balans yetmaydi')}${kpi("Do'konlar",u.shops)}${kpi('Faol kuzatuvlar',u.watches)}${kpi('Band qilingan (oy)',u.bookingsMonth)}</div>
+  <div class="two" style="margin-top:12px">
+   <div class="card"><h3 style="margin-top:0">Balans</h3><div class="rowf"><input id="amt" type="number" placeholder="Summa (so'm)" style="width:150px"><input id="anote" placeholder="Izoh (masalan: Click, chek №…)" style="flex:1;min-width:140px"></div>
+    <div class="rowf"><button class="b" onclick="bal(${u.id},1)">+ To'ldirish</button><button class="g" onclick="bal(${u.id},-1)">− Kamaytirish</button></div></div>
+   <div class="card"><h3 style="margin-top:0">Huquqlar</h3><div class="rowf"><button class="${u.isUnlimited?'g':'b'}" onclick="flag(${u.id},{isUnlimited:${!u.isUnlimited}})">${u.isUnlimited?'Cheksiz tarifni olib tashlash':'♾ Cheksiz tarif berish'}</button>
+    <button class="${u.isBlocked?'g':'d'}" onclick="flag(${u.id},{isBlocked:${!u.isBlocked}})">${u.isBlocked?'Blokdan chiqarish':'Bloklash'}</button></div>
+    <label class="f">Admin izohi<textarea id="unote">${esc(u.note||'')}</textarea></label><div class="rowf"><button class="g" onclick="flag(${u.id},{note:$('#unote').value})">Izohni saqlash</button></div></div>
+   <div class="card"><h3 style="margin-top:0">Telegram'ga xabar</h3><textarea id="umsg" placeholder="Foydalanuvchiga bot nomidan xabar"></textarea><div class="rowf"><button class="b" onclick="msg(${u.id})">Yuborish</button></div></div>
+  </div>
+  <h2>Do'konlar</h2><div class="tw"><table><tr><th>Do'kon</th><th>Uzum ID</th><th>Holat</th><th>Avto-taymslot</th><th>Sinxron</th><th></th></tr>${u.shopList.map(s=>`<tr><td>${esc(s.name)}</td><td>${esc(s.externalId)}</td><td>${s.isActive?chip('Ulangan','ok'):chip('Uzilgan')}</td><td>${s.ruleEnabled?chip(s.ruleMode==='BOOK'?'Avto band':'Faqat xabar','ok')+' '+s.ruleDays+' kun, '+esc(s.ruleTime):'—'}</td><td>${dt(s.syncedAt)} ${s.syncError?chip(s.syncError,'bad'):''}</td><td>${s.isActive?`<button class="d" onclick="detach(${s.id},${u.id})">Uzish</button>`:''}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">Do\'kon yo\'q</td></tr>'}</table></div>
+  <h2>Kuzatuvlar</h2>${watchTable(u.watchList)}
+  <h2>Balans harakatlari</h2>${payTable(u.payments)}`;
+},
+async watches(arg){
+  if(arg)return VIEWS.watch(arg);
+  const st=VIEWS._ws||'active';const r=await api('/api/watches?status='+st);
+  $('#main').innerHTML=`<div class="rowf"><button class="${st==='active'?'b':'g'}" onclick="VIEWS._ws='active';go('watches')">Faol</button><button class="${st!=='active'?'b':'g'}" onclick="VIEWS._ws='history';go('watches')">Tarix</button><span class="sp"></span><span class="mut">${r.items.length} ta</span></div>${watchTable(r.items,true)}`;
+},
+async watch(id){
+  const w=await api('/api/watches/'+id);
+  $('#main').innerHTML=`<div class="rowf"><button class="g" onclick="go('watches')">← Orqaga</button><b style="font-size:16px">Kuzatuv #${w.id} · nakladnoy №${esc(w.invoice)}</b>${stChip(w)}<span class="sp"></span>${w.status==='ACTIVE'||w.seeking?`<button class="d" onclick="stopW(${w.id})">${w.seeking?'Ertaroq qidirishni to\'xtatish':"To'xtatish"}</button>`:''}</div>
+  <div class="card"><div>Foydalanuvchi: <a href="#" onclick="go('users',${w.userId});return false">${esc(w.user)}</a> · Do'kon: ${esc(w.shop)}</div><div>Oyna: ${w.dateFrom} – ${w.dateTo}, ${w.timeFrom}–${w.timeTo} · Rejim: ${w.mode==='BOOK'?'avtomatik band qilish':'faqat xabar'}</div>
+  <div>Tekshiruvlar: ${w.checks} · oxirgisi: ${dt(w.lastCheckedAt)}${w.booked?' · <b>Band: '+esc(w.booked)+'</b>':''}</div>${w.lastError?`<div>${chip(w.lastError,'bad')}</div>`:''}${w.stopMessage?`<div class="mut">${esc(w.stopMessage)}</div>`:''}</div>
+  <h2>Band qilish urinishlari</h2><div class="tw"><table><tr><th>Vaqt</th><th>Slot</th><th>Tur</th><th>Holat</th><th>Kim</th><th>Xato</th></tr>${w.bookings.map(b=>`<tr><td>${dt(b.createdAt)}</td><td>${esc(b.slot)}</td><td>${b.trigger}</td><td>${chip(b.status,b.status==='BOOKED'?'ok':b.status==='FAILED'?'':'bad')}</td><td>${esc(b.actor)}</td><td class="wrap">${esc(b.error||'')}</td></tr>`).join('')||'<tr><td colspan="6" class="mut">Urinish yo\'q</td></tr>'}</table></div>
+  <h2>Tarix</h2><div class="tw"><table>${w.log.map(l=>`<tr><td>${dt(l.at)}</td><td>${chip(l.kind)}</td><td class="wrap">${esc(l.text)}${l.n>1?' <span class="mut">×'+l.n+'</span>':''}</td></tr>`).join('')}</table></div>`;
+},
+async shops(){
+  const r=await api('/api/shops');
+  $('#main').innerHTML=`<div class="tw"><table><tr><th>Do'kon</th><th>Uzum ID</th><th>Foydalanuvchi</th><th>Holat</th><th>Avto-taymslot</th><th>Oxirgi sinxron</th><th></th></tr>${r.items.map(s=>`<tr><td>${esc(s.name)}</td><td>${esc(s.externalId)}</td><td>${s.userId?`<a href="#" onclick="go('users',${s.userId});return false">${esc(s.user)}</a>`:'—'}</td><td>${s.isActive?chip('Ulangan','ok'):chip('Uzilgan')}</td><td>${s.ruleEnabled?chip(s.ruleMode==='BOOK'?'Avto band':'Faqat xabar','ok'):'—'}</td><td>${dt(s.syncedAt)} ${s.syncError?chip(s.syncError,'bad'):''}</td><td>${s.isActive?`<button class="d" onclick="detach(${s.id})">Uzish</button>`:''}</td></tr>`).join('')||'<tr><td colspan="7" class="mut">Do\'kon yo\'q</td></tr>'}</table></div>
+  <p class="mut">«Uzish» — do'konni foydalanuvchidan ajratadi (masalan, boshqa odam noto'g'ri ulab olgan bo'lsa). Faol kuzatuvlar to'xtaydi, band qilingan slotlar joyida qoladi.</p>`;
+},
+async payments(){const r=await api('/api/payments');$('#main').innerHTML=payTable(r.items,true)},
+async settings(){
+  const [s,u,t]=await Promise.all([api('/api/settings'),api('/api/uzum'),api('/api/telegram')]);
+  const th=t.mode!=='live'?chip('Bot tokeni yo\'q','warn'):t.error?chip(t.error,'bad'):t.ours?chip('Webhook ulangan','ok'):chip('Webhook ulanmagan','bad');
+  const tg=t.serverless?`<div class="card"><h3 style="margin-top:0">Telegram webhook (Vercel) ${th}</h3>
+   <div class="mut">${esc(t.url)}${t.pending?' · navbatda: '+t.pending:''}${t.lastError?' · oxirgi xato: '+esc(t.lastError):''}</div>
+   <div class="rowf"><button class="b" onclick="tgHook()">Webhookni ulash</button>${t.cron?chip('CRON_SECRET bor','ok'):chip('CRON_SECRET yo\'q — kuzatuv ishlamaydi','bad')}</div>
+   <div class="mut">Har deploy'dan keyin bir marta bosing. Kuzatuvni har daqiqada /api/cron/tick ishga tushiradi.</div></div>`:'';
+  const uz=u.status==='VALID'?chip('Ulangan','ok'):u.status==='NONE'?chip('Ulanmagan','bad'):chip('Sessiya tugagan','bad');
+  $('#main').innerHTML=`<div class="two">
+  <div class="card"><h3 style="margin-top:0">Uzum menejer akkaunti ${uz}</h3>
+   <div class="mut">${u.email?esc(u.email)+' · ':''}${u.shops!=null?"ko'rinayotgan do'konlar: "+u.shops+' · ':''}tugash: ${dt(u.expiresAt)}${u.refreshable?' · o\'zi yangilanadi':''}${u.source==='env'?' · token .env dan':''}</div>${u.error?`<div>${chip(u.error,'bad')}</div>`:''}
+   <h3>Login va parol bilan ulash</h3><div class="rowf"><input id="ul" placeholder="Telefon yoki login" autocomplete="off"><input id="up" type="password" placeholder="Parol" autocomplete="new-password"><button class="b" onclick="uzLogin()">Ulash</button></div><div class="mut">Parol saqlanmaydi — faqat token (shifrlangan) saqlanadi.</div>
+   <h3>Yoki tokenni joylash</h3><textarea id="ut" placeholder="access token (seller.uzum.uz brauzer sessiyasidan)"></textarea><div class="rowf"><input id="ur" placeholder="refresh token (ixtiyoriy)" style="flex:1"><button class="g" onclick="uzToken()">Saqlash</button><button class="d" onclick="uzOff()">Uzish</button></div></div>
+  ${tg}
+  <div class="card"><h3 style="margin-top:0">Xizmat</h3>
+   <div class="rowf"><label><input id="s_enabled" type="checkbox" ${s.enabled?'checked':''}> Xizmat yoqilgan</label></div>
+   <div class="rowf"><label><input id="s_writesEnabled" type="checkbox" ${s.writesEnabled?'checked':''}> <b>Uzum'da band qilish yoqilgan</b></label></div><div class="mut">O'chiq bo'lsa: hech narsa band qilinmaydi, bot faqat xabar beradi va «Band qilish» tugmalari chiqmaydi.</div>
+   <div class="rowf"><label class="f">Menejer telefon raqami (sotuvchi shu raqamni qo'shadi)<input id="s_managerPhone" value="${esc(s.managerPhone)}"></label></div>
+   <div class="rowf"><label class="f"><b>1 ta surish narxi, so'm</b><input id="s_bookingPrice" type="number" min="0" step="1000" value="${s.bookingPrice}" style="width:150px"></label><label class="f">Yangi foydalanuvchiga bonus, so'm<input id="s_welcomeBonus" type="number" min="0" step="1000" value="${s.welcomeBonus}" style="width:150px"></label></div><div class="mut">Narx har muvaffaqiyatli band qilishda balansdan yechiladi (0 = bepul). Slot olinmasa pul darhol qaytadi. «Cheksiz tarif» berilgan foydalanuvchidan yechilmaydi.</div>
+   <div class="rowf"><label class="f">Tekshiruv oralig'i (s)<input id="s_fboIntervalSeconds" type="number" value="${s.fboIntervalSeconds}" style="width:100px"></label><label class="f">So'rovlar orasi (ms)<input id="s_fboSessionGapMs" type="number" value="${s.fboSessionGapMs}" style="width:100px"></label><label class="f">Nakladnoy sinxroni (s)<input id="s_invoiceSyncSeconds" type="number" value="${s.invoiceSyncSeconds}" style="width:100px"></label></div>
+   <label class="f">To'lov ko'rsatmasi (botda «Balansni to'ldirish»)<textarea id="s_paymentText">${esc(s.paymentText)}</textarea></label>
+   <div class="rowf"><label class="f">Yordam kontakti<input id="s_supportContact" value="${esc(s.supportContact)}" placeholder="@username"></label></div>
+   <div class="rowf"><button class="b" onclick="saveSettings()">Saqlash</button></div></div></div>`;
+},
+async audit(){
+  const r=await api('/api/audit');
+  $('#main').innerHTML=`<div class="tw"><table><tr><th>Vaqt</th><th>Amal</th><th>Holat</th><th>Kim</th><th>Foydalanuvchi</th><th>Tafsilot</th></tr>${r.items.map(a=>`<tr><td>${dt(a.createdAt)}</td><td>${esc(a.action)}</td><td>${chip(a.status,a.status==='success'?'ok':a.status==='failed'?'bad':'')}</td><td>${esc(a.actor)}</td><td>${a.userId?`<a href="#" onclick="go('users',${a.userId});return false">#${a.userId}</a>`:'—'}</td><td class="wrap mut">${esc(a.error||'')} ${esc(JSON.stringify(a.details||{}))}</td></tr>`).join('')}</table></div>`;
+}};
+function watchTable(items,withUser){return `<div class="tw"><table><tr><th>#</th>${withUser?'<th>Foydalanuvchi</th>':''}<th>Do'kon</th><th>Nakladnoy</th><th>Oyna</th><th>Rejim</th><th>Holat</th><th>Oxirgi tekshiruv</th><th class="num">Tekshiruv</th></tr>${items.map(w=>`<tr class="row" onclick="go('watches',${w.id})"><td>${w.id}</td>${withUser?`<td>${esc(w.user)}</td>`:''}<td>${esc(w.shop)}</td><td>№${esc(w.invoice)}</td><td>${w.dateFrom.slice(5)} – ${w.dateTo.slice(5)}, ${w.timeFrom}–${w.timeTo}</td><td>${w.mode==='BOOK'?'🤖 avto':'🔔 xabar'}</td><td>${stChip(w)} ${w.booked?esc(w.booked):''} ${w.lastError?chip('xato','bad'):''}</td><td>${dt(w.lastCheckedAt)}</td><td class="num">${w.checks}</td></tr>`).join('')||`<tr><td colspan="9" class="mut">Kuzatuv yo'q</td></tr>`}</table></div>`}
+const PK={TOPUP:["To'ldirish",'ok'],CHARGE:['Surish','' ],REFUND:['Qaytarildi','ok'],BONUS:['Bonus','ok'],ADJUST:['Tuzatish','warn'],PURCHASE:['Tarif',''],GRANT:['Admin','']};
+function payTable(items,withUser){return `<div class="tw"><table><tr><th>Vaqt</th>${withUser?'<th>Foydalanuvchi</th>':''}<th>Tur</th><th class="num">Summa</th><th class="num">Balans</th><th>Izoh</th><th>Kim</th></tr>${items.map(p=>`<tr><td>${dt(p.createdAt)}</td>${withUser?`<td><a href="#" onclick="go('users',${p.userId});return false">${esc(p.user)}</a></td>`:''}<td>${chip((PK[p.kind]||[p.kind])[0],(PK[p.kind]||[])[1])}</td><td class="num">${p.amount>0?'+':''}${money(p.amount)}</td><td class="num">${money(p.balanceAfter)}</td><td class="wrap">${esc(p.note||'')}</td><td>${esc(p.actor||'')}</td></tr>`).join('')||`<tr><td colspan="7" class="mut">Yozuv yo'q</td></tr>`}</table></div>`}
+async function bal(id,sign){const a=Math.abs(parseInt($('#amt').value||'0',10));if(!a)return toast('Summani kiriting');if(!confirm((sign>0?"Balans to'ldirilsinmi: +":'Balans kamaytirilsinmi: −')+money(a)+" so'm?"))return;await api(`/api/users/${id}/balance`,{amount:sign*a,note:$('#anote').value});toast('Bajarildi');go('users',id)}
+async function flag(id,b){await api(`/api/users/${id}/flags`,b);toast('Saqlandi');go('users',id)}
+async function msg(id){const text=$('#umsg').value.trim();if(!text)return;await api(`/api/users/${id}/message`,{text});toast('Navbatga qo\'yildi');$('#umsg').value=''}
+async function detach(id,uid){if(!confirm("Do'kon uzilsinmi? Faol kuzatuvlar to'xtaydi."))return;await api(`/api/shops/${id}/detach`,{});toast('Uzildi');uid?go('users',uid):go('shops')}
+async function stopW(id){if(!confirm("Kuzatuv to'xtatilsinmi?"))return;await api(`/api/watches/${id}/stop`,{});go('watches',id)}
+async function saveSettings(){const b={};for(const k of ['managerPhone','bookingPrice','welcomeBonus','fboIntervalSeconds','fboSessionGapMs','invoiceSyncSeconds','paymentText','supportContact'])b[k]=$('#s_'+k).value;b.enabled=$('#s_enabled').checked;b.writesEnabled=$('#s_writesEnabled').checked;
+  if(b.writesEnabled&&!confirm("Band qilish yoqilsinmi? Bot foydalanuvchilar nomidan Uzum'da slot band qiladi."))return;await api('/api/settings',b);toast('Saqlandi');go('settings')}
+async function uzLogin(){await api('/api/uzum/login',{username:$('#ul').value,password:$('#up').value});toast('Ulandi');go('settings')}
+async function uzToken(){await api('/api/uzum/token',{accessToken:$('#ut').value,refreshToken:$('#ur').value});toast('Saqlandi');go('settings')}
+async function tgHook(){await api('/api/telegram/webhook',{});toast('Webhook ulandi');go('settings')}
+async function uzOff(){if(!confirm("Uzum ulanishi uzilsinmi? Hamma kuzatuvlar to'xtab qoladi."))return;await api('/api/uzum/disconnect',{});go('settings')}
+go('stats');
+</script>
+</body>
+</html>

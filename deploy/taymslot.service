@@ -1,0 +1,16 @@
+# Docker'siz o'rnatish (Ubuntu/Debian VPS):
+#   sudo cp deploy/taymslot.service /etc/systemd/system/ && sudo systemctl enable --now taymslot
+[Unit]
+Description=Taymslot bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/taymslot-bot
+ExecStart=/opt/taymslot-bot/.venv/bin/python -m app.main
+Restart=always
+RestartSec=3
+User=taymslot
+
+[Install]
+WantedBy=multi-user.target

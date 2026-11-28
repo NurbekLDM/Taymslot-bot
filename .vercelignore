@@ -1,0 +1,10 @@
+.env
+data/
+tests/
+scripts/
+deploy/
+Dockerfile
+docker-compose.yml
+.claude/
+.pytest_cache/
+__pycache__/

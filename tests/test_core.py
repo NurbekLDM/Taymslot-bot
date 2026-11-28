@@ -1,0 +1,396 @@
+"""Qabul mezonlari (TAYMSLOT_TALABLAR.md, 12-bo'lim) — soxta Uzum va soxta Telegram bilan."""
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+
+from app import auto as AU
+from app import billing as BL
+from app import bot as BOT
+from app import db as D
+from app import watcher as TW
+from app.fake_uzum import TZ, ms
+
+
+def today():
+    return datetime.now(TZ).date()
+
+
+def mk(e, mode="WATCH", inv="8002", days=5, tf="00:00", tt="23:59"):
+    return TW.create_watch(e.db, e.user, e.shop, inv, today(), today() + timedelta(days=days), tf, tt, mode, actor="Ali", consent=mode == "BOOK")
+
+
+def events(e, type_=None):
+    q = select(D.Event).order_by(D.Event.id)
+    return [x for x in e.db.scalars(q) if type_ is None or x.type == type_]
+
+
+def writes(e, on=True):
+    D.set_cfg(e.db, {"writesEnabled": on})
+
+
+def test_whole_day_window_takes_slot_ending_at_midnight(env):
+    w = mk(env)
+    d = today() + timedelta(days=2)
+    a = datetime.fromtimestamp(ms(d, 23) / 1000, TZ)
+    assert TW.matches(w, a, a + timedelta(hours=1), D.now())
+    w.time_from, w.time_to = "08:00", "12:00"
+    assert not TW.matches(w, a, a + timedelta(hours=1), D.now())
+
+
+def test_watch_notifies_once_per_slot(env):
+    w = mk(env)
+    assert TW.check(env.db, w) == "found"
+    assert TW.check(env.db, w) == "found"
+    found = events(env, "TIMESLOT_FOUND")
+    assert len(found) == 1 and len(found[0].payload["slots"]) == 3
+    assert env.fake.sets == []
+    assert env.fake.gets[0]["timeFrom"] >= ms(today(), 0)             # hozir + 1 soatdan so'raladi (aks holda soxta Uzum 400 beradi)
+
+
+def test_book_mode_only_notifies_while_writes_disabled(env):
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "found"
+    assert env.fake.sets == [] and events(env, "TIMESLOT_FOUND")[0].payload["notBookedReason"] == "writes"
+
+
+def test_book_mode_books_once_and_confirms_by_reread(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "booked"
+    assert len(env.fake.sets) == 1 and w.status == "BOOKED" and w.booked_from is not None
+    b = env.db.scalars(select(D.Booking)).one()
+    assert b.status == "BOOKED" and b.confirmed and b.trigger == "AUTO"
+    assert w.seek_earlier and w.updates_left == 1                     # o'zgartirish qolgan → ertaroq slot qidiriladi
+    assert len(events(env, "TIMESLOT_BOOKED")) == 1
+    with pytest.raises(TW.ServiceError) as x:                         # bron qilingan nakladnoy qayta band qilinmaydi
+        mk(env, "BOOK")
+    assert x.value.code == "ALREADY_RESERVED"
+
+
+def test_taken_slot_is_set_aside_and_watch_goes_on(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    env.fake.fail["set"] = "taken"
+    assert TW.check(env.db, w) == "taken"
+    assert w.status == "ACTIVE" and env.db.scalars(select(D.Booking)).one().status == "FAILED"
+    env.fake.fail.clear()
+    assert TW.check(env.db, w) == "booked"                            # keyingi slot band qilinadi (birinchisi 2 daqiqa chetda)
+    assert TW.slot_label("uz", w.booked_from).endswith("09:00")
+
+
+def test_not_editable_stops(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    env.fake.fail["set"] = "not_editable"
+    assert TW.check(env.db, w) == "stopped" and w.stop_code == "NOT_EDITABLE"
+    assert len(events(env, "TIMESLOT_STOPPED")) == 1
+
+
+def test_three_403_in_a_row_stop(env):
+    w = mk(env)
+    env.fake.fail["get"] = "403"
+    assert [TW.check(env.db, w) for _ in range(3)] == ["error", "error", "stopped"]
+    assert w.stop_code == "FBO_FORBIDDEN"
+
+
+def test_429_is_a_short_pause_and_slows_down(env):
+    w = mk(env)
+    env.fake.fail["get"] = "429"
+    now = D.now()
+    assert TW.check(env.db, w, now=now) == "error"
+    assert w.next_check_at - now <= TW.MAX_RATE_BACKOFF and w.last_error is None and w.log[-1]["kind"] == "wait"
+    assert TW._slow["f"] > 1.0
+    env.fake.fail.clear()
+    TW.check(env.db, w)
+    assert w.failures == 0
+
+
+def test_ambiguous_answer_is_resolved_by_reread(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    env.fake.fail["set_after"] = "500"                                # Uzum yozdi, lekin javob yo'qoldi
+    assert TW.check(env.db, w) == "booked"
+    w2 = mk(env, "BOOK", inv="8006")
+    env.fake.fail.pop("set_after")
+    env.fake.fail["set"] = "500"                                      # yozilmadi: tegilmagani tasdiqlanadi → qayta urinish mumkin
+    assert TW.check(env.db, w2) == "retry" and w2.status == "ACTIVE"
+    assert env.db.scalars(select(D.Booking).where(D.Booking.watch_id == w2.id)).one().target_guard is None   # himoya bo'shatilgan
+
+
+def test_unconfirmed_is_never_retried(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    orig = TW.fbo_invoice
+    calls = {"n": 0}
+
+    def flaky(db, shop, ext):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise TW.U.UzumError("timeout")
+        return orig(db, shop, ext)
+    TW.fbo_invoice = flaky
+    env.fake.fail["set"] = "500"
+    try:
+        assert TW.check(env.db, w) == "unconfirmed"
+    finally:
+        TW.fbo_invoice = orig
+    assert w.status == "STOPPED" and w.stop_code == "UNCONFIRMED"
+    b = env.db.scalars(select(D.Booking)).one()
+    assert b.status == "UNCONFIRMED" and b.target_guard is not None    # himoyalar qoladi
+
+
+def test_near_slot_is_only_asked_even_in_book_mode(env):
+    writes(env)
+    w = mk(env, "BOOK", days=1)                                       # slotlar bugun + 3 kunda: oxirgi kundan 2 kun keyin
+    assert TW.check(env.db, w) == "near"
+    ev = events(env, "TIMESLOT_FOUND")
+    assert len(ev) == 1 and ev[0].payload["near"] and ev[0].payload["daysAfter"] == 2 and env.fake.sets == []
+    assert TW.book_now(env.db, env.user, w, TW.parse_ts(ev[0].payload["slotFrom"]), actor="Ali", is_near=True) == "booked"
+
+
+def test_far_slot_is_not_offered(env):
+    w = mk(env, days=1)
+    d = today() + timedelta(days=10)
+    env.fake.slots = [{"timeFrom": ms(d, 9), "timeTo": ms(d, 10)}]
+    assert TW.check(env.db, w) == "none" and events(env) == []
+    assert "juda uzoq" in w.log[-1]["text"]
+
+
+def test_earlier_slot_is_offered_and_moved_only_by_tap(env):
+    writes(env)
+    d = today() + timedelta(days=3)
+    env.fake.slots = [{"timeFrom": ms(d, 14), "timeTo": ms(d, 15)}]
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "booked" and TW.seeking(w)
+    assert TW.check(env.db, w) == "none"
+    env.fake.slots.append({"timeFrom": ms(d, 9), "timeTo": ms(d, 10)})
+    assert TW.check(env.db, w) == "earlier" and TW.check(env.db, w) == "earlier"
+    assert len(events(env, "TIMESLOT_EARLIER")) == 1 and len(env.fake.sets) == 1      # o'zi ko'chirmaydi
+    want = TW.parse_ts(ms(d, 9))
+    assert TW.move_now(env.db, env.user, w, want, actor="Ali") == "moved"
+    assert TW.slot_label("uz", w.booked_from).endswith("09:00") and not w.seek_earlier and w.seek_stop_code == "NO_UPDATES_LEFT"
+    assert [b.trigger for b in env.db.scalars(select(D.Booking).order_by(D.Booking.id))] == ["AUTO", "MOVE"]
+
+
+def test_move_refused_when_slot_changed_in_cabinet(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "booked"
+    env.fake.invoices[110414][8002]["timeSlotReservation"]["timeFrom"] += 3_600_000
+    assert TW.move_now(env.db, env.user, w, TW.parse_ts(ms(today() + timedelta(days=3), 8)), actor="Ali") == "stopped"
+    assert w.seek_stop_code == "CHANGED" and len(env.fake.sets) == 1
+
+
+def pays(e, kind):
+    return [x for x in e.db.scalars(select(D.Payment).order_by(D.Payment.id)) if x.kind == kind]
+
+
+def test_booking_charges_price_once(env):
+    writes(env)
+    D.set_cfg(env.db, {"bookingPrice": 25000})
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "booked"
+    env.db.refresh(env.user)
+    assert env.user.balance == 1_000_000 - 25000
+    assert env.db.scalars(select(D.Booking)).one().price == 25000
+    assert [x.amount for x in pays(env, "CHARGE")] == [-25000] and not pays(env, "REFUND")
+
+
+def test_refused_slot_refunds_money(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    env.fake.fail["set"] = "taken"
+    assert TW.check(env.db, w) == "taken"
+    env.db.refresh(env.user)
+    assert env.user.balance == 1_000_000                              # slot olinmadi → pul qaytdi
+    assert len(pays(env, "CHARGE")) == 1 and [x.amount for x in pays(env, "REFUND")] == [20000]
+    assert env.db.scalars(select(D.Booking)).one().price == 0
+
+
+def test_no_money_means_notify_only_and_unlimited_is_free(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    env.user.balance = 5000                                           # narx 20 000
+    env.db.commit()
+    assert TW.check(env.db, w) == "found" and w.status == "ACTIVE"    # o'zi band qilmaydi, faqat xabar
+    assert not env.fake.sets and events(env, "TIMESLOT_FOUND")[0].payload["notBookedReason"] == "limit"
+    with pytest.raises(TW.ServiceError) as x:
+        mk(env, inv="8006")
+    assert x.value.code == "NO_MONEY"
+    with pytest.raises(TW.ServiceError) as x:
+        TW.book_now(env.db, env.user, w, TW.parse_ts(w.found_slots[0]["from"]), actor="Ali")
+    assert x.value.code == "NO_MONEY" and not env.fake.sets
+    env.user.is_unlimited = True                                      # admin bergan cheksiz tarif: pul yechilmaydi
+    env.db.commit()
+    w.notified_key = None
+    assert TW.check(env.db, w) == "booked"
+    env.db.refresh(env.user)
+    assert env.user.balance == 5000 and not pays(env, "CHARGE")
+
+
+def test_blocked_user_pauses_but_never_stops(env):
+    w = mk(env)
+    env.user.is_blocked = True
+    env.db.commit()
+    assert TW.check(env.db, w) == "skipped" and w.status == "ACTIVE"
+
+
+def test_welcome_bonus_once(env):
+    D.set_cfg(env.db, {"welcomeBonus": 20000})
+    u = D.User(tg_id=2002, name="Yangi", lang="uz", balance=0)
+    env.db.add(u)
+    env.db.flush()
+    assert BL.welcome(env.db, u) == 20000 and BL.welcome(env.db, u) == 0
+    env.db.commit()
+    assert u.balance == 20000 and BL.can_pay(env.db, u)
+
+
+def test_callback_signature_and_ttl(env):
+    data = BOT.cb("k", 7, D.now())
+    assert BOT.parse_cb(data)[:2] == ("k", 7)
+    assert BOT.parse_cb(data.replace(":7:", ":8:")) == "bad"
+    assert BOT.parse_cb(data, now=D.now() + timedelta(days=8)) == "old"
+    assert len(data.encode()) <= 64
+
+
+def test_shop_connect_rules(env):
+    other = D.User(tg_id=2002, name="Vali", sub_until=D.now() + timedelta(days=5))
+    env.db.add(other)
+    env.db.commit()
+    with pytest.raises(TW.ServiceError) as x:
+        AU.connect_shop(env.db, other, "110414")
+    assert x.value.code == "SHOP_TAKEN"
+    with pytest.raises(TW.ServiceError) as x:
+        AU.connect_shop(env.db, other, "999999")
+    assert x.value.code == "SHOP_NOT_VISIBLE"
+    assert AU.connect_shop(env.db, other, "220002").user_id == other.id
+
+
+def _press(env, data, mid=1, text="x", markup=None):
+    BOT.handle_update({"callback_query": {"id": "c1", "from": {"id": 1001, "first_name": "Ali"}, "data": data,
+                                          "message": {"message_id": mid, "chat": {"id": 1001, "type": "private"}, "text": text, "reply_markup": markup or {}}}})
+    env.db.expire_all()
+
+
+def test_new_invoice_question_and_auto_button(env):
+    writes(env)
+    AU.sync_shop(env.db, env.shop)                                    # mavjud aktlar: birinchi ko'rilganda yangi hisoblanadi
+    asked = events(env, "TIMESLOT_INVOICE_NEW")
+    assert len(asked) == 2
+    AU.sync_shop(env.db, env.shop)
+    assert len(events(env, "TIMESLOT_INVOICE_NEW")) == 2              # har aktga bir marta
+    BOT.dispatch(env.db)
+    sent = [p for m, p in env.tg.sent if m == "sendMessage"]
+    kb = sent[0]["reply_markup"]["inline_keyboard"]
+    assert len(sent) == 2 and sum(len(r) for r in kb) == 3
+    _press(env, kb[0][0]["callback_data"], markup=sent[0]["reply_markup"])
+    w = env.db.scalars(select(D.Watch)).one()
+    assert w.mode == "BOOK" and w.consent_at is not None and w.status == "ACTIVE"
+    assert TW.check(env.db, w) == "booked"
+
+
+def test_found_message_buttons_and_manual_book(env):
+    writes(env)
+    w = mk(env)
+    TW.check(env.db, w)
+    BOT.dispatch(env.db)
+    msg = [p for m, p in env.tg.sent if m == "sendMessage"][-1]
+    rows = msg["reply_markup"]["inline_keyboard"]
+    assert len(rows) == 4 and "To'xtatish" in rows[-1][0]["text"]     # 3 slot + to'xtatish
+    env.fake.slots.pop(0)                                             # bosilgan slot ketib qolgan: faqat ogohlantirish, kuzatuv faol
+    _press(env, rows[0][0]["callback_data"], markup=msg["reply_markup"])
+    assert env.db.get(D.Watch, w.id).status == "ACTIVE"
+    _press(env, rows[1][0]["callback_data"], markup=msg["reply_markup"])
+    w = env.db.get(D.Watch, w.id)
+    assert w.status == "BOOKED" and env.db.scalars(select(D.Booking).where(D.Booking.status == "BOOKED")).one().trigger == "MANUAL"
+
+
+def test_foreign_user_cannot_press(env):
+    w = mk(env)
+    BOT.handle_update({"callback_query": {"id": "c9", "from": {"id": 5555, "first_name": "Begona"}, "data": BOT.cb("s", w.id),
+                                          "message": {"message_id": 1, "chat": {"id": 5555, "type": "private"}, "text": "x"}}})
+    env.db.expire_all()
+    assert env.db.get(D.Watch, w.id).status == "ACTIVE"
+
+
+def test_auto_rule_creates_watch_once(env):
+    writes(env)
+    AU.save_rule(env.db, env.shop, enabled=True, mode="BOOK", actor="Ali")
+    AU.sync_shop(env.db, env.shop)
+    ws = list(env.db.scalars(select(D.Watch)))
+    assert len(ws) == 2 and all(w.mode == "BOOK" and w.consent_at for w in ws) and events(env, "TIMESLOT_INVOICE_NEW") == []
+    TW.stop_watch(env.db, ws[0], "Ali")
+    AU.sync_shop(env.db, env.shop)
+    assert env.db.query(D.Watch).count() == 2                         # to'xtatilgan kuzatuv qayta yaratilmaydi
+
+
+def test_slot_command_lists_everything(env):
+    mk(env)
+    BOT.handle_update({"message": {"message_id": 5, "from": {"id": 1001, "first_name": "Ali"}, "chat": {"id": 1001, "type": "private"}, "text": "/slot"}})
+    text = env.tg.sent[-1][1]["text"]
+    assert "Faol kuzatuvlar" in text and "1100010010021" in text
+
+
+def test_admin_api(env):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    c = TestClient(app)
+    assert c.get("/api/stats").status_code == 401
+    assert c.post("/api/login", json={"login": "admin", "password": "wrong"}).status_code == 401
+    assert c.post("/api/login", json={"login": "admin", "password": "admin-pass"}).status_code == 200
+    h = {"X-Requested-With": "taymslot"}
+    assert c.get("/api/stats").json()["users"] == 1
+    uid = env.user.id
+    assert c.post(f"/api/users/{uid}/balance", json={"amount": 50000}).status_code == 403          # CSRF sarlavhasiz
+    r = c.post(f"/api/users/{uid}/balance", json={"amount": 50000, "note": "Click"}, headers=h).json()
+    assert r["balance"] == 1_050_000 and r["payments"][0]["kind"] == "TOPUP"
+    r = c.post(f"/api/users/{uid}/flags", json={"isUnlimited": True}, headers=h).json()
+    assert r["isUnlimited"] and r["plan"] == "Cheksiz"
+    assert c.post("/api/settings", json={"writesEnabled": True, "fboIntervalSeconds": 1}, headers=h).json() == {**c.get("/api/settings").json(), "writesEnabled": True, "fboIntervalSeconds": 3}
+
+
+# ─── Vercel (serverless): cron tick, ijara qulfi, webhook ───────────────────────
+
+def test_tick_books_and_sends(env):
+    from app import workers as WK
+    D.set_cfg(env.db, {"writesEnabled": True})
+    today = datetime.now(TW.TZ).date()
+    w = TW.create_watch(env.db, env.user, env.shop, "8002", today, today + timedelta(days=7), "00:00", "23:59", "BOOK", actor="Ali", consent=True)
+    out = WK.tick(0.2, pause=0.05)
+    assert out["ok"] and out["checked"] >= 1 and out["sent"] >= 1
+    env.db.expire_all()
+    assert env.db.get(D.Watch, w.id).status != "ACTIVE" or env.db.query(D.Booking).count() == 1
+    assert env.db.query(D.Booking).count() == 1
+    assert any(m == "sendMessage" for m, _ in env.tg.sent)
+
+
+def test_tick_lease_blocks_second_runner(env):
+    from app import workers as WK
+    assert D.lease_take(env.db, "tick", "other", 60)
+    assert WK.tick(0.1, pause=0.05) == {"ok": True, "busy": True}
+    assert not D.lease_take(env.db, "tick", "third", 60)
+    D.lease_drop(env.db, "tick", "other")
+    assert WK.tick(0.1, pause=0.05).get("loops", 0) >= 1
+
+
+def test_cron_and_webhook_need_secret(env):
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import app
+    c = TestClient(app)
+    assert c.get("/api/cron/tick").status_code == 401                      # CRON_SECRET yo'q → hech kim chaqira olmaydi
+    settings.cron_secret, settings.tick_seconds = "cron-secret-123", 0.1
+    try:
+        assert c.get("/api/cron/tick", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert c.get("/api/cron/tick", headers={"Authorization": "Bearer cron-secret-123"}).json()["ok"] is True
+    finally:
+        settings.cron_secret, settings.tick_seconds = "", 55
+    env.tg.sent.clear()                                                    # tick yangi nakladnoylar haqida xabar yuborgan
+    upd = {"update_id": 1, "message": {"message_id": 5, "chat": {"id": 1001, "type": "private"}, "from": {"id": 1001, "first_name": "Ali"}, "text": "/slot"}}
+    assert c.post("/api/tg/webhook", json=upd).status_code == 403
+    assert c.post("/api/tg/webhook", json=upd, headers={"X-Telegram-Bot-Api-Secret-Token": "x"}).status_code == 403
+    assert not env.tg.sent
+    assert c.post("/api/tg/webhook", json=upd, headers={"X-Telegram-Bot-Api-Secret-Token": settings.webhook_secret}).status_code == 200
+    assert any(m == "sendMessage" and p["chat_id"] == 1001 for m, p in env.tg.sent)

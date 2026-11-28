@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {"name": "taymslot-demo", "runtimeExecutable": "python", "runtimeArgs": ["scripts/demo.py"], "port": 8099}
+  ]
+}

@@ -1,0 +1,391 @@
+"""Admin panel API: foydalanuvchilar, balans, obuna, tariflar, kuzatuvlar, statistika, sozlamalar, Uzum ulanishi.
+Kirish: ADMIN_LOGIN / ADMIN_PASSWORD → imzolangan cookie (HttpOnly, 12 soat). Uzum tokeni hech qachon brauzerga chiqmaydi."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import time
+from datetime import timedelta
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from sqlalchemy import func, or_, select
+
+from app import auto as AU
+from app import billing as BL
+from app import db as D
+from app import uzum as U
+from app import watcher as TW
+from app import workers as WK
+from app.config import DATA, settings
+
+router = APIRouter()
+COOKIE, TTL = "ts_admin", 12 * 3600
+STATIC = Path(__file__).parent / "static"
+_fails: dict[str, list[float]] = {}
+
+
+def admin_password() -> str:
+    """ADMIN_PASSWORD berilmagan bo'lsa, bir marta tasodifiy parol yaratilib data/admin_password.txt ga yoziladi."""
+    if settings.admin_password:
+        return settings.admin_password
+    f = DATA / "admin_password.txt"
+    if not f.exists():
+        DATA.mkdir(parents=True, exist_ok=True)
+        f.write_text(secrets.token_urlsafe(12), encoding="utf-8")
+    return f.read_text(encoding="utf-8").strip()
+
+
+def _sign(exp: int) -> str:
+    return hmac.new(settings.app_secret.encode(), f"admin|{exp}".encode(), hashlib.sha256).hexdigest()
+
+
+def get_db():
+    with D.SessionLocal() as db:
+        yield db
+
+
+def auth(request: Request) -> str:
+    v = request.cookies.get(COOKIE) or ""
+    exp, _, sig = v.partition(".")
+    if not exp.isdigit() or int(exp) < time.time() or not hmac.compare_digest(sig, _sign(int(exp))):
+        raise HTTPException(401, "Kirish talab qilinadi")
+    if request.method != "GET" and request.headers.get("x-requested-with") != "taymslot":     # CSRF: brauzer formasi bu sarlavhani qo'ya olmaydi
+        raise HTTPException(403, "So'rov rad etildi")
+    return settings.admin_login
+
+
+def bad(e: Exception) -> HTTPException:
+    return HTTPException(400, getattr(e, "message", None) or str(e))
+
+
+@router.get("/")
+def index():
+    return FileResponse(STATIC / "admin.html")
+
+
+@router.post("/api/login")
+async def login(request: Request, response: Response):
+    ip = request.client.host if request.client else "?"
+    recent = [x for x in _fails.get(ip, []) if x > time.time() - 600]
+    if len(recent) >= 8:
+        raise HTTPException(429, "Juda ko'p urinish — 10 daqiqadan keyin qayta urinib ko'ring")
+    body = await request.json()
+    ok = hmac.compare_digest(str(body.get("login") or ""), settings.admin_login) & hmac.compare_digest(str(body.get("password") or ""), admin_password())
+    if not ok:
+        _fails[ip] = [*recent, time.time()]
+        raise HTTPException(401, "Login yoki parol noto'g'ri")
+    exp = int(time.time()) + TTL
+    response.set_cookie(COOKIE, f"{exp}.{_sign(exp)}", max_age=TTL, httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return {"ok": True}
+
+
+@router.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+# ─── statistika ─────────────────────────────────────────────────────────────────
+
+@router.get("/api/stats")
+def stats(db=Depends(get_db), _=Depends(auth)):
+    now, c = D.now(), D.cfg(db)
+    cnt = lambda q: db.scalar(q) or 0   # noqa: E731
+    month = BL.month_start()
+    days = []
+    for i in range(13, -1, -1):
+        a = (now - timedelta(days=i)).astimezone(TW.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        b = a + timedelta(days=1)
+        days.append({"day": f"{a:%d.%m}",
+                     "bookings": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.created_at >= a, D.Booking.created_at < b)),
+                     "users": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= a, D.User.created_at < b))})
+    return {
+        "users": cnt(select(func.count()).select_from(D.User)),
+        "usersActive": cnt(select(func.count()).select_from(D.User).where(or_(D.User.balance > 0, D.User.is_unlimited.is_(True)), D.User.is_blocked.is_(False))),
+        "usersNew7": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= now - timedelta(days=7))),
+        "shops": cnt(select(func.count()).select_from(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None))),
+        "watchesActive": cnt(select(func.count()).select_from(D.Watch).where(D.Watch.status.in_(TW.OPEN))),
+        "watchesSeeking": cnt(select(func.count()).select_from(D.Watch).where(D.Watch.status == "BOOKED", D.Watch.seek_earlier.is_(True))),
+        "bookingsMonth": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger != "MOVE", D.Booking.created_at >= month)),
+        "bookingsTotal": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger != "MOVE")),
+        "bookingsAuto": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger == "AUTO")),
+        "unconfirmed": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "UNCONFIRMED")),
+        "revenueMonth": -cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind.in_(("CHARGE", "REFUND")), D.Payment.created_at >= month)),
+        "revenueTotal": -cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind.in_(("CHARGE", "REFUND")))),
+        "bookingPrice": BL.price(db),
+        "topupsMonth": cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind == "TOPUP", D.Payment.created_at >= month)),
+        "balances": cnt(select(func.coalesce(func.sum(D.User.balance), 0))),
+        "eventsFailed": cnt(select(func.count()).select_from(D.Event).where(D.Event.status == "FAILED", D.Event.created_at >= now - timedelta(days=1))),
+        "days": days, "writesEnabled": bool(c.get("writesEnabled")), "enabled": bool(c.get("enabled", True)),
+        "uzum": U.session_state(db), "uzumMode": settings.uzum_mode, "telegram": settings.telegram_mode,
+        "workers": {"fastAt": D.iso(WK.state["fast_at"]), "syncAt": D.iso(WK.state["sync_at"]), "checked": WK.state["checked"], "slow": round(TW._slow["f"], 2)},   # noqa: SLF001
+    }
+
+
+# ─── foydalanuvchilar ───────────────────────────────────────────────────────────
+
+def user_dict(db, u: D.User, full: bool = False) -> dict:
+    lim = BL.limits(db, u)
+    out = {"id": u.id, "tgId": u.tg_id, "username": u.username, "name": u.name, "lang": u.lang, "balance": u.balance or 0,
+           "plan": "Cheksiz" if BL.unlimited(u) else None, "canPay": BL.can_pay(db, u),
+           "active": lim is not None, "isUnlimited": bool(u.is_unlimited), "isAdmin": BL.is_admin(u), "isBlocked": bool(u.is_blocked), "chatOk": bool(u.chat_ok),
+           "note": u.note, "createdAt": D.iso(u.created_at), "lastSeenAt": D.iso(u.last_seen_at),
+           "shops": db.scalar(select(func.count()).select_from(D.Shop).where(D.Shop.user_id == u.id, D.Shop.is_active.is_(True))) or 0,
+           "watches": TW.active_count(db, u.id)}
+    if full:
+        out["shopList"] = [shop_dict(db, s) for s in db.scalars(select(D.Shop).where(D.Shop.user_id == u.id).order_by(D.Shop.id))]
+        out["watchList"] = [watch_dict(db, w) for w in db.scalars(select(D.Watch).where(D.Watch.user_id == u.id).order_by(D.Watch.id.desc()).limit(30))]
+        out["payments"] = [pay_dict(db, p) for p in db.scalars(select(D.Payment).where(D.Payment.user_id == u.id).order_by(D.Payment.id.desc()).limit(30))]
+        out["bookingsMonth"] = BL.bookings_this_month(db, u.id)
+        out["limits"] = lim
+    return out
+
+
+def shop_dict(db, s: D.Shop) -> dict:
+    u = db.get(D.User, s.user_id) if s.user_id else None
+    return {"id": s.id, "externalId": s.external_id, "name": s.name, "userId": s.user_id, "user": (u.name or u.username or str(u.tg_id)) if u else None,
+            "isActive": s.is_active, "ruleEnabled": s.rule_enabled, "ruleMode": s.rule_mode, "ruleDays": s.rule_days, "ruleTime": f"{s.rule_time_from}–{s.rule_time_to}",
+            "syncedAt": D.iso(s.synced_at), "syncError": s.sync_error, "createdAt": D.iso(s.created_at)}
+
+
+def watch_dict(db, w: D.Watch, full: bool = False) -> dict:
+    s, u = db.get(D.Shop, w.shop_id), db.get(D.User, w.user_id)
+    out = {"id": w.id, "userId": w.user_id, "user": (u.name or u.username or str(u.tg_id)) if u else None, "shop": s.name if s else None, "invoice": w.invoice_number,
+           "dateFrom": w.date_from.isoformat(), "dateTo": w.date_to.isoformat(), "timeFrom": w.time_from, "timeTo": w.time_to, "mode": w.mode, "status": w.status,
+           "seeking": TW.seeking(w), "stopCode": w.stop_code, "stopMessage": w.stop_message, "lastCheckedAt": D.iso(w.last_checked_at), "checks": w.checks or 0,
+           "lastError": w.last_error, "found": len(w.found_slots or []), "booked": TW.slot_label("uz", w.booked_from, w.booked_to) if w.booked_from else None,
+           "createdAt": D.iso(w.created_at), "createdBy": w.created_by}
+    if full:
+        out["log"] = list(w.log or [])[::-1]
+        out["bookings"] = [{"id": b.id, "status": b.status, "trigger": b.trigger, "slot": TW.slot_label("uz", b.slot_from, b.slot_to), "actor": b.actor,
+                            "error": b.error, "createdAt": D.iso(b.created_at)} for b in db.scalars(select(D.Booking).where(D.Booking.watch_id == w.id).order_by(D.Booking.id))]
+    return out
+
+
+def pay_dict(db, p: D.Payment) -> dict:
+    u = db.get(D.User, p.user_id)
+    return {"id": p.id, "userId": p.user_id, "user": (u.name or u.username or str(u.tg_id)) if u else None, "kind": p.kind, "amount": p.amount,
+            "balanceAfter": p.balance_after, "note": p.note, "actor": p.actor, "createdAt": D.iso(p.created_at)}
+
+
+def _user(db, uid: int) -> D.User:
+    u = db.get(D.User, uid)
+    if u is None:
+        raise HTTPException(404, "Foydalanuvchi topilmadi")
+    return u
+
+
+@router.get("/api/users")
+def users(q: str = "", filter: str = "all", page: int = 0, db=Depends(get_db), _=Depends(auth)):
+    now, st = D.now(), select(D.User)
+    if q.strip():
+        s = f"%{q.strip().lstrip('@')}%"
+        cond = [D.User.username.ilike(s), D.User.name.ilike(s), D.User.phone.ilike(s)]
+        if q.strip().isdigit():
+            cond += [D.User.tg_id == int(q.strip()), D.User.id == int(q.strip())]
+        st = st.where(or_(*cond))
+    if filter == "active":
+        st = st.where(or_(D.User.balance > 0, D.User.is_unlimited.is_(True)), D.User.is_blocked.is_(False))
+    elif filter == "expired":
+        st = st.where(D.User.balance <= 0, D.User.is_unlimited.is_(False))
+    elif filter == "blocked":
+        st = st.where(D.User.is_blocked.is_(True))
+    elif filter == "unlimited":
+        st = st.where(D.User.is_unlimited.is_(True))
+    total = db.scalar(select(func.count()).select_from(st.subquery())) or 0
+    rows = db.scalars(st.order_by(D.User.id.desc()).limit(50).offset(max(0, page) * 50))
+    return {"items": [user_dict(db, u) for u in rows], "total": total, "page": page}
+
+
+@router.get("/api/users/{uid}")
+def user_get(uid: int, db=Depends(get_db), _=Depends(auth)):
+    return user_dict(db, _user(db, uid), True)
+
+
+@router.post("/api/users/{uid}/balance")
+async def user_balance(uid: int, request: Request, db=Depends(get_db), actor=Depends(auth)):
+    """Balansni to'ldirish (+) yoki kamaytirish (−). Har harakat to'lovlar jurnaliga yoziladi."""
+    u, b = _user(db, uid), await request.json()
+    try:
+        amount = int(b.get("amount") or 0)
+        BL.adjust_balance(db, u, amount, str(b.get("note") or "")[:500] or None, f"admin:{actor}")
+    except (BL.BillingError, ValueError) as e:
+        db.rollback()
+        raise bad(e) from None
+    TW.audit(db, None, "ADMIN_BALANCE", "success", f"admin:{actor}", {"amount": amount, "balance": u.balance}, user_id=u.id)
+    if amount > 0:
+        TW.emit(db, u.id, "BALANCE_TOPUP", {"amount": amount, "balance": u.balance}, f"topup:{u.id}:{time.time_ns()}")
+    db.commit()
+    return user_dict(db, u, True)
+
+
+@router.post("/api/users/{uid}/flags")
+async def user_flags(uid: int, request: Request, db=Depends(get_db), actor=Depends(auth)):
+    u, b = _user(db, uid), await request.json()
+    for key, attr in (("isUnlimited", "is_unlimited"), ("isBlocked", "is_blocked")):
+        if key in b:
+            setattr(u, attr, bool(b[key]))
+    if "note" in b:
+        u.note = str(b["note"] or "")[:2000] or None
+    TW.audit(db, None, "ADMIN_USER_FLAGS", "success", f"admin:{actor}", {k: b[k] for k in ("isUnlimited", "isBlocked") if k in b}, user_id=u.id)
+    db.commit()
+    return user_dict(db, u, True)
+
+
+@router.post("/api/users/{uid}/message")
+async def user_message(uid: int, request: Request, db=Depends(get_db), _=Depends(auth)):
+    u, b = _user(db, uid), await request.json()
+    text = str(b.get("text") or "").strip()
+    if not text:
+        raise HTTPException(400, "Matn bo'sh")
+    TW.emit(db, u.id, "ADMIN_MESSAGE", {"text": text[:3500]}, f"admmsg:{u.id}:{time.time_ns()}")
+    db.commit()
+    return {"ok": True}
+
+
+# ─── kuzatuvlar, do'konlar, to'lovlar, audit ────────────────────────────────────
+
+@router.get("/api/watches")
+def watches(status: str = "active", db=Depends(get_db), _=Depends(auth)):
+    seek = (D.Watch.status == "BOOKED") & D.Watch.seek_earlier.is_(True)
+    st = select(D.Watch).where(D.Watch.status.in_(TW.OPEN) | seek) if status == "active" else select(D.Watch).where(~D.Watch.status.in_(TW.OPEN), ~seek)
+    return {"items": [watch_dict(db, w) for w in db.scalars(st.order_by(D.Watch.id.desc()).limit(200))]}
+
+
+@router.get("/api/watches/{wid}")
+def watch_get(wid: int, db=Depends(get_db), _=Depends(auth)):
+    w = db.get(D.Watch, wid)
+    if w is None:
+        raise HTTPException(404, "Kuzatuv topilmadi")
+    return watch_dict(db, w, True)
+
+
+@router.post("/api/watches/{wid}/stop")
+def watch_stop(wid: int, db=Depends(get_db), actor=Depends(auth)):
+    w = db.get(D.Watch, wid)
+    if w is None:
+        raise HTTPException(404, "Kuzatuv topilmadi")
+    try:
+        TW.stop_watch(db, w, f"admin:{actor}")
+    except TW.ServiceError as e:
+        raise bad(e) from None
+    return watch_dict(db, w, True)
+
+
+@router.get("/api/shops")
+def shops(db=Depends(get_db), _=Depends(auth)):
+    return {"items": [shop_dict(db, s) for s in db.scalars(select(D.Shop).order_by(D.Shop.id.desc()).limit(500))]}
+
+
+@router.post("/api/shops/{sid}/detach")
+def shop_detach(sid: int, db=Depends(get_db), actor=Depends(auth)):
+    s = db.get(D.Shop, sid)
+    if s is None:
+        raise HTTPException(404, "Do'kon topilmadi")
+    AU.disconnect_shop(db, s, f"admin:{actor}")
+    return shop_dict(db, s)
+
+
+@router.get("/api/payments")
+def payments(db=Depends(get_db), _=Depends(auth)):
+    return {"items": [pay_dict(db, p) for p in db.scalars(select(D.Payment).order_by(D.Payment.id.desc()).limit(200))]}
+
+
+@router.get("/api/audit")
+def audit_list(db=Depends(get_db), _=Depends(auth)):
+    return {"items": [{"id": a.id, "userId": a.user_id, "watchId": a.watch_id, "action": a.action, "status": a.status, "actor": a.actor, "details": a.details,
+                       "error": a.error, "createdAt": D.iso(a.created_at)} for a in db.scalars(select(D.Audit).order_by(D.Audit.id.desc()).limit(200))]}
+
+
+# ─── sozlamalar va Uzum ulanishi ────────────────────────────────────────────────
+
+EDITABLE = {"enabled": bool, "writesEnabled": bool, "fboIntervalSeconds": (3, 120), "fboSessionGapMs": (100, 10000), "fboMaxRps": (1, 50),
+            "invoiceSyncSeconds": (30, 3600), "bookingPrice": (0, 10_000_000), "welcomeBonus": (0, 10_000_000), "managerPhone": str, "paymentText": str, "supportContact": str}
+
+
+@router.get("/api/settings")
+def settings_get(db=Depends(get_db), _=Depends(auth)):
+    return {k: v for k, v in D.cfg(db).items() if k in EDITABLE}
+
+
+@router.post("/api/settings")
+async def settings_set(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    b, patch = await request.json(), {}
+    for k, kind in EDITABLE.items():
+        if k not in b:
+            continue
+        if kind is bool:
+            patch[k] = bool(b[k])
+        elif kind is str:
+            patch[k] = str(b[k] or "")[:2000]
+        else:
+            try:
+                patch[k] = max(kind[0], min(kind[1], int(b[k])))
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{k}: raqam kerak") from None
+    TW.audit(db, None, "ADMIN_SETTINGS", "success", f"admin:{actor}", {k: v for k, v in patch.items() if k not in ("paymentText",)})
+    out = D.set_cfg(db, patch)
+    return {k: v for k, v in out.items() if k in EDITABLE}
+
+
+@router.get("/api/uzum")
+def uzum_get(db=Depends(get_db), _=Depends(auth)):
+    return U.session_state(db, live=True)
+
+
+@router.post("/api/uzum/login")
+async def uzum_login(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    """Menejer akkauntini login/parol bilan ulash. Parol saqlanmaydi va logga yozilmaydi."""
+    b = await request.json()
+    try:
+        U.login(db, str(b.get("username") or "").strip(), str(b.get("password") or ""))
+    except U.UzumError as e:
+        db.rollback()
+        raise bad(e) from None
+    TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": "login"})
+    db.commit()
+    return U.session_state(db, live=True)
+
+
+@router.post("/api/uzum/token")
+async def uzum_token(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    b = await request.json()
+    try:
+        U.import_token(db, str(b.get("accessToken") or ""), str(b.get("refreshToken") or "") or None)
+    except U.UzumError as e:
+        db.rollback()
+        raise bad(e) from None
+    TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": "token"})
+    db.commit()
+    return U.session_state(db, live=True)
+
+
+@router.post("/api/uzum/disconnect")
+def uzum_disconnect(db=Depends(get_db), actor=Depends(auth)):
+    U.disconnect(db)
+    TW.audit(db, None, "ADMIN_UZUM_DISCONNECT", "success", f"admin:{actor}", {})
+    db.commit()
+    return U.session_state(db)
+
+
+# ─── Telegram webhook (Vercel) ──────────────────────────────────────────────────
+
+@router.get("/api/telegram")
+def telegram_get(request: Request, _=Depends(auth)):
+    from app import serverless as SV
+    return {"serverless": settings.serverless, "cron": bool(settings.cron_secret), "url": SV.webhook_url(request), **SV.webhook_info()}
+
+
+@router.post("/api/telegram/webhook")
+def telegram_webhook_set(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    from app import serverless as SV
+    try:
+        out = SV.webhook_set(request)
+    except (ValueError, SV.TG.TgError) as e:
+        raise HTTPException(400, getattr(e, "description", None) or str(e)) from None
+    TW.audit(db, None, "TG_WEBHOOK_SET", "OK", f"admin:{actor}")
+    db.commit()
+    return out
