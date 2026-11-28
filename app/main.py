@@ -43,19 +43,25 @@ def _build() -> FastAPI:
     def healthz():
         return {"ok": True}
 
-    if _VERCEL and os.getenv("ROUTE_DEBUG", "1") == "1":              # vaqtinchalik: Vercel ilovaga qaysi yo'lni berayotganini ko'rish
-        from starlette.exceptions import HTTPException as SHE
-        from starlette.responses import JSONResponse
-
-        @a.exception_handler(SHE)
-        async def _dbg(request, exc):
-            if exc.status_code != 404:
-                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-            h = {k: v for k, v in request.headers.items() if any(x in k for x in ("path", "uri", "url", "matched", "original", "invoke"))}
-            return JSONResponse({"detail": "Not Found", "path": request.scope.get("path"), "root_path": request.scope.get("root_path"),
-                                 "headers": sorted(request.headers.keys()), "hint": h}, status_code=404)
-
     return a
+
+
+class RestorePath:
+    """Vercel rewrite funksiyaga har doim /api/index yo'lini beradi; asl yo'l vercel.json orqali `__path` so'rov parametrida keladi — shu yerda tiklanadi."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            from urllib.parse import parse_qsl, urlencode
+            qs = parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
+            got = [v for k, v in qs if k == "__path"]
+            if got:
+                path = "/" + got[-1].lstrip("/")
+                rest = urlencode([(k, v) for k, v in qs if k != "__path"])
+                scope = dict(scope, path=path, raw_path=path.encode(), query_string=rest.encode("latin-1"))
+        await self.inner(scope, receive, send)
 
 
 if _VERCEL:
@@ -66,6 +72,7 @@ if _VERCEL:
     except Exception as e:  # noqa: BLE001 — bo'sh 500 o'rniga sababi ko'rinsin
         from app.boot import failed_app
         app = failed_app(e)
+    app = RestorePath(app)
 else:
     app = _build()
 

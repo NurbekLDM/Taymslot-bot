@@ -416,3 +416,12 @@ def test_tick_chains_second_leg_once(env, monkeypatch):
     assert c.get("/api/cron/tick?leg=2").status_code == 401
     monkeypatch.setattr(WK, "tick", lambda seconds: {"ok": True, "busy": True})
     assert "chained" not in c.get("/api/cron/tick", headers=h).json() and len(kicked) == 1
+
+
+def test_vercel_rewrite_path_is_restored(env):
+    from fastapi.testclient import TestClient
+    from app.main import RestorePath, app
+    c = TestClient(RestorePath(app))
+    assert c.get("/api/index?__path=/healthz").json() == {"ok": True}
+    assert c.get("/api/index?__path=/api/users&q=ali").status_code == 401        # asl yo'l va qolgan parametrlar saqlanadi
+    assert c.get("/api/index").status_code == 404
