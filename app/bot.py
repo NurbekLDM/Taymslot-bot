@@ -427,6 +427,17 @@ def _mode_step(u: D.User) -> tuple[str, dict]:
         TG.kb([[(t(L, "b_auto"), "m:nm:B")], [(t(L, "b_watch"), "m:nm:W")]])
 
 
+def _stats_line(db, L: str, inv: D.Invoice, df: date, dt: date) -> str:
+    """«Bu oraliqqa 7 kunda N ta slot bo'shadi, ko'pi soat …» — yig'ilgan kuzatuvlardan."""
+    from app import slotstats
+    s = slotstats.summary(db, inv.stock_id, df, dt, D.now())
+    if s is None:
+        return t(L, "cf_stats_none")
+    if not s["count"]:
+        return t(L, "cf_stats_zero")
+    return t(L, "cf_stats", n=s["count"], h=slotstats.hours_text(s["hours"]))
+
+
 def _confirm_step(db, u: D.User) -> tuple[str, dict | None]:
     """Boshlashdan oldingi xulosa: nima suriladi, qayerga, qancha turadi, Uzum'da nechta o'zgartirish qoladi."""
     L, st = u.lang, u.state or {}
@@ -440,6 +451,7 @@ def _confirm_step(db, u: D.User) -> tuple[str, dict | None]:
     lines = [f"📦 <b>№{E(inv.number or '')}</b> · 🛒 {E(shop.name or '')}",
              t(L, "cf_now", cur=TW.slot_label(L, inv.reserved_from, inv.reserved_to)) if inv.reserved_from is not None else t(L, "cf_noslot"),
              t(L, "cf_range", df=dm(st["df"]), dt=dm(st["dt"]), tf=st["tf"], tt=st["tt"]) + (t(L, "cf_plus", n=nx) if nx else ""),
+             _stats_line(db, L, inv, date.fromisoformat(st["df"]), date.fromisoformat(st["dt"])),
              t(L, "cf_mode_b" if book else "cf_mode_w"),
              t(L, "cf_free") if price <= 0 else t(L, "cf_pay", price=money(price), bal=money(u.balance)),
              t(L, "cf_updates", left=max(0, left - 1)), "", t(L, "cf_ask")]

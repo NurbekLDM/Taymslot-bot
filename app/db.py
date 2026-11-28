@@ -106,6 +106,7 @@ class Invoice(Base):
     reserved_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     updates_left: Mapped[int | None] = mapped_column(Integer)
     stock_title: Mapped[str | None] = mapped_column(String(300))
+    stock_id: Mapped[str | None] = mapped_column(String(32))                    # ombor ID (slot statistikasi shu bo'yicha)
     mark: Mapped[str | None] = mapped_column(String(12))                        # None | ASKED | WATCH | SKIPPED | FAILED | DECLINED | OLD
     mark_code: Mapped[str | None] = mapped_column(String(40))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -232,6 +233,19 @@ class Setting(Base):
     value: Mapped[dict | None] = mapped_column(JSON)
 
 
+class SlotOpening(Base):
+    """Omborda bo'sh slot paydo bo'lgan payt (statistika: «7 kunda nechta slot bo'shadi»)."""
+    __tablename__ = "slot_openings"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stock_id: Mapped[str] = mapped_column(String(32))
+    slot_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    slot_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))          # birinchi marta bo'sh ko'ringan vaqt
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    initial: Mapped[bool] = mapped_column(Boolean, default=False)               # kuzatuv boshlanganda allaqachon bo'sh edi — sanoqqa kirmaydi
+    __table_args__ = (Index("ix_slot_opening_stock", "stock_id", "slot_from"), Index("ix_slot_opening_seen", "stock_id", "seen_at"))
+
+
 class Lease(Base):
     """Bir vaqtda faqat bitta cron tick ishlashi uchun ijara qulfi (serverless'da jarayon ichidagi qulf yetmaydi)."""
     __tablename__ = "leases"
@@ -286,7 +300,7 @@ def set_cfg(db, patch: dict) -> dict:
     return cfg(db)
 
 
-SCHEMA = 3                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
+SCHEMA = 4                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
 
 
 def _add_missing_columns() -> None:

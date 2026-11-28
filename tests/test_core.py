@@ -605,3 +605,42 @@ def test_cancel_on_confirm_step_creates_nothing(env):
         _tap(env, data)
     env.db.refresh(env.user)
     assert env.user.state is None and not env.db.scalars(select(D.Watch)).all()
+
+
+# ─── slot statistikasi ──────────────────────────────────────────────────────────
+
+def test_slot_openings_are_counted_only_while_watching_steadily(env):
+    from app import slotstats as SS
+    SS._last.clear()
+    d, now = today() + timedelta(days=3), D.now()
+    sl = lambda h: {"from": TW.parse_ts(ms(d, h)), "to": TW.parse_ts(ms(d, h + 1)), "remaining": None}   # noqa: E731
+    assert SS.summary(env.db, "77", d, d, now) is None                     # hali kuzatilmagan ombor
+    SS.observe(env.db, "77", [sl(8), sl(9)], now, force=True)              # birinchi ko'rish: bor slotlar «bo'shadi» emas
+    env.db.commit()
+    assert SS.summary(env.db, "77", d, d, now)["count"] == 0
+    SS.observe(env.db, "77", [sl(8), sl(9), sl(14)], now + timedelta(minutes=1), force=True)
+    SS.observe(env.db, "77", [sl(8), sl(9), sl(14)], now + timedelta(minutes=2), force=True)             # takror ko'rinish qayta sanalmaydi
+    env.db.commit()
+    got = SS.summary(env.db, "77", d, d, now + timedelta(minutes=3))
+    assert got["count"] == 1 and len(got["hours"]) == 1
+    assert SS.summary(env.db, "77", d + timedelta(days=1), d + timedelta(days=2), now + timedelta(minutes=3))["count"] == 0
+    SS.observe(env.db, "77", [sl(8), sl(16)], now + timedelta(hours=2), force=True)                      # uzilishdan keyin ko'ringanlar sanalmaydi
+    env.db.commit()
+    assert SS.summary(env.db, "77", d, d, now + timedelta(hours=2))["count"] == 1
+    SS.observe(env.db, "77", [sl(8), sl(16), sl(9)], now + timedelta(hours=2, minutes=1), force=True)    # 9:00 band bo'lib, yana bo'shadi
+    env.db.commit()
+    assert SS.summary(env.db, "77", d, d, now + timedelta(hours=2, minutes=2))["count"] == 2
+
+
+def test_watch_check_feeds_statistics_and_confirm_shows_it(env):
+    from app import slotstats as SS
+    SS._last.clear()
+    w = mk(env)
+    TW.check(env.db, w)
+    assert env.db.scalars(select(D.SlotOpening)).all() and SS.summary(env.db, "77", today(), today() + timedelta(days=9), D.now())["count"] == 0
+    AU.sync_shop(env.db, env.shop, notify=False)
+    inv = env.db.scalars(select(D.Invoice).where(D.Invoice.external_id == "8006")).one()
+    assert inv.stock_id == "77"
+    for data in (f"m:ni:{inv.id}", "m:nd:7", "m:nh:0", "m:nm:W"):
+        _tap(env, data)
+    assert "📊" in next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))

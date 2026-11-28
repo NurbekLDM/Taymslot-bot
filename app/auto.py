@@ -32,6 +32,7 @@ def _upsert(db, shop: D.Shop, row: dict, now: datetime) -> tuple[D.Invoice, bool
     inv.number, inv.status = str(row.get("invoiceNumber") or ext), TW.inv_status(row)
     inv.reserved_from, inv.reserved_to = (TW.parse_ts(r.get("timeFrom")), TW.parse_ts(r.get("timeTo"))) if r else (None, None)
     inv.updates_left, inv.stock_title, inv.updated_at = TW.updates(row), stock.get("title"), now
+    inv.stock_id = str(stock["id"]) if stock.get("id") is not None else inv.stock_id
     return inv, new
 
 

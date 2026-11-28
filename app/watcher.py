@@ -336,7 +336,13 @@ def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
     first = window(w)[0]
     rows = U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
                             lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)))
-    return [s for s in (_slot(r) for r in rows) if s["from"] and s["to"]]
+    slots = [s for s in (_slot(r) for r in rows) if s["from"] and s["to"]]
+    try:                                                              # statistika: qo'shimcha so'rovsiz, shu o'qilgan slotlardan
+        from app import slotstats
+        slotstats.observe(db, w.stock_id, slots, now)
+    except Exception:  # noqa: BLE001 — statistika hech qachon kuzatuvni to'xtatmaydi
+        log.warning("slot statistikasi yozilmadi", exc_info=True)
+    return slots
 
 
 def fbo_invoice(db, shop_ext: str, external_id: str) -> dict | None:
