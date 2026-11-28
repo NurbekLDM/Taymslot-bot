@@ -71,6 +71,7 @@ STOP = {
     "CANCELED": "Foydalanuvchi to'xtatdi.",
     "SHOP_REMOVED": "Do'kon uzildi. Kuzatuv to'xtatildi.",
 }
+STOP["CHANGED"] = "Nakladnoy sloti Uzum kabinetida o'zgartirilgan. Kuzatuv to'xtatildi."
 SEEK_STOP = {
     "NO_UPDATES_LEFT": "Slotni o'zgartirish imkoniyati qolmadi — ertaroq slot qidirilmaydi.",
     "NOT_CREATED": "Nakladnoy holati CREATED emas — ertaroq slot qidirilmaydi.",
@@ -378,6 +379,36 @@ def invoice_problem(row: dict | None) -> str | None:
     return None
 
 
+def moving(w) -> bool:
+    """Surish kuzatuvi: nakladnoyda slot allaqachon bor edi, bot uni tanlangan oraliqqa bir marta ko'chiradi."""
+    return w.moving_from is not None
+
+
+def move_problem(w, row: dict | None) -> str | None:
+    if row is None:
+        return "INVOICE_NOT_FOUND"
+    if inv_status(row) != "CREATED":
+        return "NOT_CREATED"
+    if not _same(reserved_start(row), w.moving_from):                 # kimdir kabinetda o'zgartirgan: bot tegmaydi
+        return "CHANGED"
+    rem = updates(row)
+    if rem is None or rem <= 0:
+        return "NO_UPDATES_LEFT"
+    return None
+
+
+def _problem(w, row: dict | None) -> str | None:
+    return move_problem(w, row) if moving(w) else invoice_problem(row)
+
+
+def _landed(w, row: dict | None, slot_from) -> bool:
+    """Yozuvdan keyingi qayta o'qish: bron bormi. Surishda bron aynan YANGI slotga teng bo'lishi shart (eski bron ham «bron»)."""
+    r = reserved(row or {})
+    if not r or str(r.get("status") or "RESERVED").upper() != "RESERVED":
+        return False
+    return not moving(w) or _same(parse_ts(r.get("timeFrom")), slot_from)
+
+
 def reserved_start(row: dict | None) -> datetime | None:
     r = reserved(row or {})
     if not r or str(r.get("status") or "RESERVED").upper() != "RESERVED":
@@ -484,10 +515,12 @@ def _finish(db, w: W, b: B, shop: D.Shop, now: datetime, start, end, ref: str | 
     b.status, b.confirmed, b.uzum_ref, b.finished_at = "BOOKED", True, ref, now
     w.status, w.booked_from, w.booked_to, w.booked_at = "BOOKED", start, end, now
     w.next_check_at, w.stop_code, w.stop_message, w.updated_at = None, None, None, now
-    _log(w, "booked", f"Band qilindi: {slot_label('uz', start, end)}", now)
-    audit(db, w, "TIMESLOT_BOOK", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "uzumRef": ref, "trigger": b.trigger})
-    _notify(db, w, shop, "TIMESLOT_BOOKED", "booked", slotFrom=iso(start), slotTo=iso(end), trigger=b.trigger)
-    if row is not None:
+    extra = {"movedFrom": iso(w.moving_from), "movedTo": iso(w.moving_to)} if moving(w) else {}
+    _log(w, "booked", (f"Surildi: {slot_label('uz', start, end)} (avval: {slot_label('uz', w.moving_from, w.moving_to)})" if moving(w)
+                       else f"Band qilindi: {slot_label('uz', start, end)}"), now)
+    audit(db, w, "TIMESLOT_BOOK", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "uzumRef": ref, "trigger": b.trigger, **extra})
+    _notify(db, w, shop, "TIMESLOT_BOOKED", "booked", slotFrom=iso(start), slotTo=iso(end), trigger=b.trigger, **extra)
+    if row is not None and not moving(w) and D.cfg(db).get("seekEarlier"):   # standart: bot bitta nakladnoyga bir marta yozadi
         _seek_start(w, row, now)
 
 
@@ -503,7 +536,7 @@ def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dic
     """JUST o'qilgan slot uchun bitta urinish. -> booked | stopped | duplicate | retry | taken | unconfirmed. Chaqiruvchi ruxsatlarni tekshirgan. Commit qiladi."""
     now = now or _now()
     target = _target(w)
-    if db.scalar(select(B.id).where(B.shop_id == w.shop_id, B.target == target, B.status.in_(HELD), B.trigger != "MOVE").limit(1)) is not None:
+    if not moving(w) and db.scalar(select(B.id).where(B.shop_id == w.shop_id, B.target == target, B.status.in_(HELD), B.trigger != "MOVE").limit(1)) is not None:
         _stop(db, w, shop, "ALREADY_RESERVED", now)
         db.commit()
         return "stopped"
@@ -514,7 +547,7 @@ def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dic
         out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "retry")
         db.commit()
         return "stopped" if out == "stopped" else "retry"
-    problem = invoice_problem(row)
+    problem = _problem(w, row)
     if problem:
         _stop(db, w, shop, problem, now)
         db.commit()
@@ -530,7 +563,8 @@ def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dic
     if paid is None:                                                  # balans yetmaydi: Uzum'ga hech narsa yuborilmaydi
         db.rollback()
         return "nomoney"
-    b = B(watch_id=w.id, user_id=w.user_id, shop_id=w.shop_id, target=target, watch_guard=f"w:{w.id}", target_guard=f"{w.shop_id}:{target}",
+    guard = f"{w.shop_id}:{target}" + (f":m{ms(aware(w.moving_from))}" if moving(w) else "")     # surish: shu eski slot uchun bitta urinish
+    b = B(watch_id=w.id, user_id=w.user_id, shop_id=w.shop_id, target=target, watch_guard=f"w:{w.id}", target_guard=guard,
           slot_from=slot["from"], slot_to=slot["to"], trigger=trigger, status="PENDING", actor=actor[:200], created_at=now, price=paid)
     db.add(b)
     w.status, w.updated_at = "BOOKING", now
@@ -549,8 +583,8 @@ def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dic
     except Exception as e:  # noqa: BLE001
         return _unconfirmed(db, w, b, shop, now, classify(e)[1])
     r = reserved(row or {})
-    if not r or str(r.get("status") or "RESERVED").upper() != "RESERVED":
-        return _unconfirmed(db, w, b, shop, now, "qayta o'qishda bron ko'rinmadi")
+    if not _landed(w, row, slot["from"]):
+        return _unconfirmed(db, w, b, shop, now, "qayta o'qishda yangi slot ko'rinmadi" if moving(w) else "qayta o'qishda bron ko'rinmadi")
     _finish(db, w, b, shop, now, parse_ts(r.get("timeFrom")) or slot["from"], parse_ts(r.get("timeTo")) or slot["to"],
             str(r["id"]) if r.get("id") is not None else None, row)
     db.commit()
@@ -576,12 +610,12 @@ def _book_failed(db, w: W, b: B, shop: D.Shop, slot: dict, e: Exception, c: dict
         except Exception as e2:  # noqa: BLE001
             return _unconfirmed(db, w, b, shop, now, f"{msg}; {classify(e2)[1]}")
         r = reserved(row or {})
-        if r and str(r.get("status") or "RESERVED").upper() == "RESERVED":
+        if _landed(w, row, b.slot_from):
             _finish(db, w, b, shop, now, parse_ts(r.get("timeFrom")) or b.slot_from, parse_ts(r.get("timeTo")) or b.slot_to,
                     str(r["id"]) if r.get("id") is not None else None, row)
             db.commit()
             return "booked"
-        if row is not None and invoice_problem(row) is None:          # tegilmagani tasdiqlandi → keyinroq yana urinish mumkin
+        if row is not None and _problem(w, row) is None:              # tegilmagani tasdiqlandi → keyinroq yana urinish mumkin
             _release(b, "UZUM_ERROR", msg, now)
             BL.refund(db, b)
             aud()
@@ -774,7 +808,7 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
     if ref:
         for k in [k for k, until in ref.items() if until <= now]:
             del ref[k]
-    free = _dedupe([s for s in slots if _free(s) and not (ref and ms(s["from"]) in ref)])
+    free = _dedupe([s for s in slots if _free(s) and not (ref and ms(s["from"]) in ref) and not (moving(w) and _same(s["from"], w.moving_from))])
     good = [s for s in free if matches(w, s["from"], s["to"], now)]
     w.found_slots = [_out(s) for s in good[:MAX_FOUND]]
     writes = writes_enabled(db)
@@ -942,7 +976,12 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
         row = fbo_invoice(db, shop.external_id, ext)                  # jonli tekshiruv: sloti bor aktni kuzatmaymiz
     except Exception as e:  # noqa: BLE001
         raise api_error(e) from None
-    problem = invoice_problem(row)
+    problem, old = invoice_problem(row), None
+    if problem == "ALREADY_RESERVED" and not auto and inv_status(row) == "CREATED" and (updates(row) or 0) > 0 and reserved_start(row) is not None:
+        # Slot allaqachon belgilangan, lekin o'zgartirish qolgan → surish kuzatuvi. Bot bitta nakladnoyga faqat bir marta yozadi.
+        if db.scalar(select(B.id).where(B.shop_id == shop.id, B.target == f"FBO:{ext}", B.status.in_(HELD)).limit(1)) is not None:
+            raise ServiceError("MOVED_ONCE", "Bu nakladnoy bot orqali bir marta band qilingan — ikkinchi marta surilmaydi")
+        problem, old = None, (reserved_start(row), parse_ts((reserved(row) or {}).get("timeTo")))
     if problem:
         raise ServiceError(problem, STOP[problem].split(" Kuzatuv")[0])
     stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
@@ -952,6 +991,8 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
           checks=0, failures=0, forbidden_count=0, created_by=actor[:200], created_at=now, updated_at=now, next_check_at=now)
     if mode == "BOOK":
         w.consent_at, w.consent_by = now, actor[:200]
+    if old:
+        w.moving_from, w.moving_to = old
     db.add(w)
     db.flush()
     _log(w, "created", ("Avtomatik kuzatuv yaratildi" if auto else "Kuzatuv yaratildi") + (" (topilsa band qilish, rozilik berilgan)" if mode == "BOOK" else " (faqat xabar berish)"), now)

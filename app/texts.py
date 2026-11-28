@@ -175,6 +175,7 @@ T: dict[str, tuple[str, str]] = {
 }
 
 STOP_RU = {
+    "CHANGED": "Слот накладной изменён в кабинете Uzum.",
     "NOT_EDITABLE": "Накладную нельзя изменить (Uzum: Invoice cannot be edited).",
     "ALREADY_RESERVED": "Слот у накладной уже забронирован — повторно не бронируется.",
     "NO_UPDATES_LEFT": "У накладной не осталось изменений слота.",
@@ -206,6 +207,14 @@ T.update({
     "charged": ("💰 Yechildi: <b>{a} so'm</b> · Balans: {b} so'm", "💰 Списано: <b>{a} сум</b> · Баланс: {b} сум"),
     "no_money": ("💰 Balans yetarli emas: 1 ta surish {price} so'm, balansda {bal} so'm.", "💰 Недостаточно средств: 1 перенос {price} сум, на балансе {bal} сум."),
     "why_limit": ("ℹ️ Balans yetarli emas — o'zi band qilinmadi. «💰 Balans» bo'limida to'ldiring.", "ℹ️ Недостаточно средств — слот не забронирован автоматически. Пополните в разделе «💰 Баланс»."),
+    "pick_inv": ("📦 <b>{shop}</b> — nakladnoyni tanlang.\n📍 belgisi: slot allaqachon belgilangan — uni boshqa kunga <b>surish</b> mumkin (bot bir marta suradi).",
+                 "📦 <b>{shop}</b> — выберите накладную.\n📍 — слот уже выбран, его можно <b>перенести</b> на другой день (бот переносит один раз)."),
+    "no_inv": ("📦 <b>{shop}</b>: slot tanlash mumkin bo'lgan nakladnoy yo'q.\n\nKerak: holati «Yaratilgan» va o'zgartirish imkoniyati qolgan FBO nakladnoy.",
+               "📦 <b>{shop}</b>: нет накладных, у которых можно выбрать слот.\n\nНужна FBO-накладная в статусе «Создана» с оставшимся изменением слота."),
+    "moving_note": ("📍 Hozirgi slot: <b>{cur}</b>\nOraliqda bo'sh slot chiqsa, nakladnoy shu slotga suriladi (bir marta).",
+                    "📍 Текущий слот: <b>{cur}</b>\nКогда в диапазоне появится свободный слот, накладная будет перенесена (один раз)."),
+    "e_MOVED_ONCE": ("Bu nakladnoy bot orqali bir marta band qilingan — ikkinchi marta surilmaydi.", "Эта накладная уже была забронирована ботом — повторно не переносится."),
+    "e_CHANGED": ("Nakladnoy sloti kabinetda o'zgartirilgan.", "Слот накладной изменён в кабинете."),
     "e_NO_MONEY": ("Balans yetarli emas. «💰 Balans» bo'limida to'ldiring.", "Недостаточно средств. Пополните в разделе «💰 Баланс»."),
     "e_PLAN_REQUIRED": ("Xizmat siz uchun yopiq. Administratorga murojaat qiling.", "Сервис для вас закрыт. Обратитесь к администратору."),
 })

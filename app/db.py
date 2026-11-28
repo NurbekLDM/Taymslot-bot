@@ -146,6 +146,8 @@ class Watch(Base):
     near_notified_key: Mapped[str | None] = mapped_column(String(40))
     booked_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     booked_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    moving_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # surish kuzatuvi: yaratilgan paytdagi (eski) slot
+    moving_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     booked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     seek_earlier: Mapped[bool] = mapped_column(Boolean, default=False)
     earlier_slots: Mapped[list | None] = mapped_column(JSON)
@@ -263,7 +265,7 @@ SessionLocal = sessionmaker(engine, expire_on_commit=False)
 
 DEFAULTS = {
     "enabled": True, "writesEnabled": settings.uzum_writes_enabled, "fboIntervalSeconds": 5, "fboSessionGapMs": 500, "fboMaxRps": 10,
-    "invoiceSyncSeconds": 120, "bookingPrice": 20000, "welcomeBonus": 0, "managerPhone": settings.manager_phone,
+    "invoiceSyncSeconds": 120, "seekEarlier": False, "bookingPrice": 20000, "welcomeBonus": 0, "managerPhone": settings.manager_phone,
     "paymentText": "To'lov uchun administratorga yozing.", "supportContact": "",
 }
 
@@ -283,8 +285,32 @@ def set_cfg(db, patch: dict) -> dict:
     return cfg(db)
 
 
+SCHEMA = 2                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
+
+
+def _add_missing_columns() -> None:
+    """Jadval bor, ustun yo'q bo'lsa — ALTER TABLE ADD COLUMN (faqat qo'shadi, hech narsa o'chirmaydi)."""
+    from sqlalchemy import inspect, text
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name not in have:
+                    conn.execute(text(f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'))
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    with SessionLocal() as db:
+        row = db.get(Setting, "schema")
+        if row is None or int((row.value or {}).get("v") or 0) < SCHEMA:
+            _add_missing_columns()
+            if row is None:
+                row = Setting(key="schema")
+                db.add(row)
+            row.value = {"v": SCHEMA}
+            db.commit()
 
 
 def lease_take(db, name: str, owner: str, seconds: float) -> bool:

@@ -55,6 +55,7 @@ def test_book_mode_only_notifies_while_writes_disabled(env):
 
 
 def test_book_mode_books_once_and_confirms_by_reread(env):
+    D.set_cfg(env.db, {"seekEarlier": True})                          # eski rejim: band qilgach ertaroq slot qidirish
     writes(env)
     w = mk(env, "BOOK")
     assert TW.check(env.db, w) == "booked"
@@ -65,7 +66,7 @@ def test_book_mode_books_once_and_confirms_by_reread(env):
     assert len(events(env, "TIMESLOT_BOOKED")) == 1
     with pytest.raises(TW.ServiceError) as x:                         # bron qilingan nakladnoy qayta band qilinmaydi
         mk(env, "BOOK")
-    assert x.value.code == "ALREADY_RESERVED"
+    assert x.value.code == "MOVED_ONCE"
 
 
 def test_taken_slot_is_set_aside_and_watch_goes_on(env):
@@ -158,6 +159,7 @@ def test_far_slot_is_not_offered(env):
 
 
 def test_earlier_slot_is_offered_and_moved_only_by_tap(env):
+    D.set_cfg(env.db, {"seekEarlier": True})                          # eski rejim: band qilgach ertaroq slot qidirish
     writes(env)
     d = today() + timedelta(days=3)
     env.fake.slots = [{"timeFrom": ms(d, 14), "timeTo": ms(d, 15)}]
@@ -174,6 +176,7 @@ def test_earlier_slot_is_offered_and_moved_only_by_tap(env):
 
 
 def test_move_refused_when_slot_changed_in_cabinet(env):
+    D.set_cfg(env.db, {"seekEarlier": True})                          # eski rejim: band qilgach ertaroq slot qidirish
     writes(env)
     w = mk(env, "BOOK")
     assert TW.check(env.db, w) == "booked"
@@ -427,3 +430,68 @@ def test_vercel_rewrite_path_is_restored(env):
     assert c.get("/api/index?__path=/healthz").json() == {"ok": True}
     assert c.get("/api/index?__path=/api/users&q=ali").status_code == 401        # asl yo'l va qolgan parametrlar saqlanadi
     assert c.get("/api/index").status_code == 404
+
+
+# ─── sloti bor nakladnoyni surish (bot bir marta yozadi) ────────────────────────
+
+def reserve_in_cabinet(e, inv=8002, days=30):
+    """Sotuvchi kabinetda o'zi uzoq kunga slot belgilagan."""
+    d = today() + timedelta(days=days)
+    row = e.fake.invoices[110414][inv]
+    row["timeSlotReservation"] = {"id": 4001, "status": "RESERVED", "timeFrom": ms(d, 10), "timeTo": ms(d, 11)}
+    row["remainingAmountOfUpdates"] = 1
+    return row
+
+
+def test_reserved_invoice_is_moved_once_into_window(env):
+    writes(env)
+    row = reserve_in_cabinet(env)
+    old = row["timeSlotReservation"]["timeFrom"]
+    w = mk(env, "BOOK")
+    assert TW.moving(w) and w.status == "ACTIVE"
+    assert TW.check(env.db, w) == "booked"
+    assert len(env.fake.sets) == 1 and row["timeSlotReservation"]["timeFrom"] != old
+    assert w.status == "BOOKED" and not w.seek_earlier and TW.slot_label("uz", w.booked_from).endswith("08:00")
+    ev = events(env, "TIMESLOT_BOOKED")[0]
+    assert ev.payload["movedFrom"] and env.db.scalars(select(D.Booking)).one().price == 20000
+    row["remainingAmountOfUpdates"] = 1                                # Uzum yana imkon bersa ham bot ikkinchi marta surmaydi
+    with pytest.raises(TW.ServiceError) as x:
+        mk(env, "BOOK")
+    assert x.value.code == "MOVED_ONCE"
+
+
+def test_moving_watch_stops_if_slot_changed_in_cabinet(env):
+    writes(env)
+    row = reserve_in_cabinet(env)
+    w = mk(env, "BOOK")
+    d = today() + timedelta(days=40)
+    row["timeSlotReservation"] = {"id": 4002, "status": "RESERVED", "timeFrom": ms(d, 12), "timeTo": ms(d, 13)}
+    assert TW.check(env.db, w) == "stopped" and w.stop_code == "CHANGED" and not env.fake.sets
+    env.db.refresh(env.user)
+    assert env.user.balance == 1_000_000                               # hech narsa yechilmagan
+
+
+def test_booked_invoice_is_not_touched_again(env):
+    writes(env)
+    w = mk(env, "BOOK")
+    assert TW.check(env.db, w) == "booked" and not w.seek_earlier       # standart: ertaroq slot qidirilmaydi — bitta yozuv
+    with pytest.raises(TW.ServiceError) as x:
+        mk(env, "BOOK")
+    assert x.value.code == "MOVED_ONCE" and len(env.fake.sets) == 1
+
+
+def test_picker_lists_reserved_invoices_too(env):
+    reserve_in_cabinet(env, 8006)
+    AU.sync_shop(env.db, env.shop, notify=False)
+    got = {i.external_id: i for i in AU.pickable_invoices(env.db, env.shop)}
+    assert set(got) == {"8002", "8006"} and AU.movable(got["8006"]) and AU.waiting(got["8002"])
+    assert [i.external_id for i in AU.waiting_invoices(env.db, env.shop)] == ["8002"]
+
+
+def test_new_column_is_added_to_an_old_database(env):
+    from sqlalchemy import inspect, text
+    with D.engine.begin() as c:
+        c.execute(text("ALTER TABLE watches DROP COLUMN moving_to"))
+        c.execute(text("DELETE FROM settings WHERE key = 'schema'"))
+    D.init_db()
+    assert "moving_to" in {c["name"] for c in inspect(D.engine).get_columns("watches")}

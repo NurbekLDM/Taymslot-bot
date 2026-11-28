@@ -40,6 +40,17 @@ def waiting(inv: D.Invoice) -> bool:
     return inv.status == "CREATED" and inv.reserved_from is None and (inv.updates_left or 0) > 0
 
 
+def movable(inv: D.Invoice) -> bool:
+    """Sloti belgilangan, lekin hali topshirilmagan va o'zgartirish imkoniyati qolgan akt — boshqa kunga surish mumkin."""
+    return inv.status == "CREATED" and inv.reserved_from is not None and (inv.updates_left or 0) > 0
+
+
+def pickable_invoices(db, shop: D.Shop, limit: int = 12) -> list[D.Invoice]:
+    """Yangi kuzatuv uchun tanlov: slot kutayotganlar + sloti bor, surish mumkin bo'lganlar."""
+    rows = db.scalars(select(D.Invoice).where(D.Invoice.shop_id == shop.id, D.Invoice.status == "CREATED").order_by(D.Invoice.id.desc()).limit(80))
+    return [i for i in rows if (waiting(i) or movable(i)) and not has_open_watch(db, shop.id, i.external_id)][:limit]
+
+
 def has_open_watch(db, shop_id: int, ext: str) -> bool:
     return db.scalar(select(D.Watch.id).where(D.Watch.shop_id == shop_id, D.Watch.invoice_external_id == ext, D.Watch.status.in_(TW.OPEN)).limit(1)) is not None
 

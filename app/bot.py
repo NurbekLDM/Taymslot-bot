@@ -361,10 +361,15 @@ def _wizard_invoices(db, u: D.User, s: D.Shop) -> tuple[str, dict]:
     except Exception as e:  # noqa: BLE001
         db.rollback()
         return err(L, TW.api_error(e).code), TG.kb([[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
-    invs = AU.waiting_invoices(db, s, 10)
+    invs = AU.pickable_invoices(db, s, 12)
     if not invs:
         return t(L, "no_inv", shop=E(s.name or "")), TG.kb([[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
-    return t(L, "pick_inv", shop=E(s.name or "")), TG.kb([[(f"📦 №{i.number}" + (f" · {i.stock_title}" if i.stock_title else ""), f"m:ni:{i.id}")] for i in invs]
+
+    def label(i: D.Invoice) -> str:                                   # sloti bor akt: hozirgi sanasi ko'rinadi (surish)
+        if i.reserved_from is not None:
+            return f"📦 №{i.number} · 📍 {D.aware(i.reserved_from).astimezone(TZ):%d.%m %H:%M}"
+        return f"📦 №{i.number}" + (f" · {i.stock_title}" if i.stock_title else "")
+    return t(L, "pick_inv", shop=E(s.name or "")), TG.kb([[(label(i), f"m:ni:{i.id}")] for i in invs]
                                                          + [[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
 
 
@@ -750,6 +755,8 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
             inv.mark, u.state = "WATCH", None
             db.commit()
             text = t(L, "created_book" if mode == "BOOK" else "created_watch", n=E(w.invoice_number or ""), df=dm(w.date_from), dt=dm(w.date_to), tf=w.time_from, tt=w.time_to)
+            if TW.moving(w):
+                text += "\n\n" + t(L, "moving_note", cur=TW.slot_label(L, w.moving_from, w.moving_to))
             if mode == "BOOK" and not TW.writes_enabled(db):
                 text += t(L, "writes_off_note")
             show(text, TG.kb([[(t(L, "b_stop"), cb("s", w.id))]]))
