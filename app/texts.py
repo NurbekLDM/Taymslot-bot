@@ -215,6 +215,13 @@ T.update({
                     "📍 Текущий слот: <b>{cur}</b>\nКогда в диапазоне появится свободный слот, накладная будет перенесена (один раз)."),
     "e_MOVED_ONCE": ("Bu nakladnoy bot orqali bir marta band qilingan — ikkinchi marta surilmaydi.", "Эта накладная уже была забронирована ботом — повторно не переносится."),
     "e_CHANGED": ("Nakladnoy sloti kabinetda o'zgartirilgan.", "Слот накладной изменён в кабинете."),
+    "cal_start": ("📅 Nakladnoy <b>№{n}</b>\n\n<b>Boshlanish kunini</b> bosing. Keyin tugash kunini bosasiz — bot shu ikki sana orasidan slot qidiradi.",
+                  "📅 Накладная <b>№{n}</b>\n\nНажмите <b>первый день</b>. Затем нажмёте последний — бот ищет слот между этими датами."),
+    "cal_end": ("📅 Nakladnoy <b>№{n}</b>\n\n✅ Boshlanish: <b>{d}</b>\nEndi <b>tugash kunini</b> bosing (faqat bitta kun kerak bo'lsa, shu kunni yana bosing).",
+                "📅 Накладная <b>№{n}</b>\n\n✅ Начало: <b>{d}</b>\nТеперь нажмите <b>последний день</b> (если нужен один день — нажмите его ещё раз)."),
+    "cal_bad": ("Bu sanalar mos emas. Bugundan boshlab, ko'pi bilan 60 kun.", "Эти даты не подходят. С сегодня, не более 60 дней."),
+    "b_next3": ("Keyingi 3 hafta ▶️", "Следующие 3 недели ▶️"),
+    "b_ndays": ("Eng yaqin {n} kun", "Ближайшие {n} дн."),
     "e_NO_MONEY": ("Balans yetarli emas. «💰 Balans» bo'limida to'ldiring.", "Недостаточно средств. Пополните в разделе «💰 Баланс»."),
     "e_PLAN_REQUIRED": ("Xizmat siz uchun yopiq. Administratorga murojaat qiling.", "Сервис для вас закрыт. Обратитесь к администратору."),
 })

@@ -495,3 +495,79 @@ def test_new_column_is_added_to_an_old_database(env):
         c.execute(text("DELETE FROM settings WHERE key = 'schema'"))
     D.init_db()
     assert "moving_to" in {c["name"] for c in inspect(D.engine).get_columns("watches")}
+
+
+# ─── bot ichidagi admin menyusi ─────────────────────────────────────────────────
+
+def _msg(e, text, uid=1001):
+    BOT.on_message(e.db, {"message_id": 1, "chat": {"id": uid, "type": "private"}, "from": {"id": uid, "first_name": "A"}, "text": text})
+
+
+def _tap(e, data, uid=1001):
+    BOT.on_callback(e.db, {"id": "q", "from": {"id": uid, "first_name": "A"}, "data": data, "message": {"message_id": 9, "chat": {"id": uid, "type": "private"}}})
+
+
+def test_bot_admin_menu_changes_settings_and_balance(env, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "admin_telegram_ids", {1001})
+    _msg(env, "/admin")
+    assert "Admin menyusi" in env.tg.sent[-1][1]["text"]
+    _tap(env, "a:e:bookingPrice")
+    _msg(env, "abc")                                                       # noto'g'ri qiymat saqlanmaydi
+    assert D.cfg(env.db)["bookingPrice"] == 20000
+    _msg(env, "35 000")
+    assert D.cfg(env.db)["bookingPrice"] == 35000
+    _tap(env, "a:t:writesEnabled")                                         # yoqish faqat tasdiqdan keyin
+    assert not D.cfg(env.db)["writesEnabled"]
+    _tap(env, "a:t:writesEnabled:y")
+    assert D.cfg(env.db)["writesEnabled"]
+    other = D.User(tg_id=3003, name="Mijoz", lang="uz", balance=0)
+    env.db.add(other)
+    env.db.commit()
+    _tap(env, "a:find")
+    _msg(env, "3003")
+    assert "Mijoz" in env.tg.sent[-1][1]["text"]
+    _tap(env, f"a:b:{other.id}:p")
+    _msg(env, "50000 Click")
+    env.db.refresh(other)
+    assert other.balance == 50000 and len(events(env, "BALANCE_TOPUP")) == 1
+    _tap(env, f"a:f:{other.id}:u")
+    env.db.refresh(other)
+    assert other.is_unlimited
+
+
+def test_bot_admin_menu_is_closed_to_ordinary_users(env):
+    _msg(env, "/admin")
+    assert "Admin menyusi" not in env.tg.sent[-1][1]["text"]
+    _tap(env, "a:t:enabled")
+    _tap(env, "a:e:bookingPrice")
+    _tap(env, f"a:b:{env.user.id}:p")
+    _msg(env, "999999")
+    env.db.refresh(env.user)
+    assert D.cfg(env.db)["enabled"] and D.cfg(env.db)["bookingPrice"] == 20000 and env.user.balance == 1_000_000
+
+
+def _kb(e):
+    """Oxirgi yuborilgan / tahrirlangan xabarning tugmalari."""
+    return next(p["reply_markup"]["inline_keyboard"] for _, p in reversed(e.tg.sent) if p.get("reply_markup"))
+
+
+def test_calendar_first_tap_is_start_second_is_end(env):
+    AU.sync_shop(env.db, env.shop, notify=False)
+    inv = env.db.scalars(select(D.Invoice).where(D.Invoice.external_id == "8002")).one()
+    _tap(env, f"m:ni:{inv.id}")
+    kb = _kb(env)
+    days = [b["callback_data"] for row in kb for b in row if b["callback_data"].startswith("m:cd:")]
+    assert len(days) >= 14 and all(len(row) == 7 for row in kb[1:5])       # hafta kunlari + 3 hafta, har qatorda 7 ta
+    a, b = today() + timedelta(days=5), today() + timedelta(days=2)
+    _tap(env, f"m:cd:{a:%Y%m%d}")
+    env.db.refresh(env.user)
+    assert env.user.state["d1"] == a.isoformat() and "df" not in env.user.state
+    marked = [x["text"] for row in _kb(env) for x in row if x["text"].startswith("✅")]
+    assert len(marked) == 1
+    _tap(env, f"m:cd:{b:%Y%m%d}")                                          # ikkinchisi oldinroq bo'lsa ham oraliq to'g'ri tartiblanadi
+    env.db.refresh(env.user)
+    assert (env.user.state["df"], env.user.state["dt"]) == (b.isoformat(), a.isoformat()) and "d1" not in env.user.state
+    _tap(env, f"m:cd:{today() - timedelta(days=1):%Y%m%d}")                # o'tgan kun qabul qilinmaydi
+    env.db.refresh(env.user)
+    assert "d1" not in env.user.state

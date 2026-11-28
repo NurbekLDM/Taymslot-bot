@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app import auto as AU
 from app import billing as BL
+from app import botadmin as ADM
 from app import db as D
 from app import tg as TG
 from app import watcher as TW
@@ -373,6 +374,43 @@ def _wizard_invoices(db, u: D.User, s: D.Shop) -> tuple[str, dict]:
                                                          + [[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
 
 
+CAL_DAYS = 60                                                        # kalendar shu kungacha (kuzatuv oralig'i chegarasi bilan bir xil)
+MONTHS = {"uz": ["Yanvar", "Fevral", "Mart", "Aprel", "May", "Iyun", "Iyul", "Avgust", "Sentabr", "Oktabr", "Noyabr", "Dekabr"],
+          "ru": ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]}
+WEEKDAYS = {"uz": ["Du", "Se", "Ch", "Pa", "Ju", "Sh", "Ya"], "ru": ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]}
+
+
+def _cal_first(today: date) -> date:
+    return today - timedelta(days=today.weekday())                   # shu haftaning dushanbasi
+
+
+def _calendar(u: D.User, page: int = 0) -> tuple[str, dict]:
+    """Sana tanlash: birinchi bosilgan kun — boshlanish, ikkinchisi — tugash. Har sahifada 3 hafta."""
+    L, st = u.lang if u.lang in MONTHS else "uz", u.state or {}
+    today = datetime.now(TZ).date()
+    last = today + timedelta(days=CAL_DAYS)
+    page = max(0, min(page, (last - _cal_first(today)).days // 21))
+    start = _cal_first(today) + timedelta(days=21 * page)
+    d1 = date.fromisoformat(st["d1"]) if st.get("d1") else None
+    head = max(start, today)
+    rows = [[(f"{MONTHS[L][head.month - 1]} {head.year}", "m:noop")], [(x, "m:noop") for x in WEEKDAYS[L]]]
+    for week in range(3):
+        row = []
+        for i in range(7):
+            d = start + timedelta(days=7 * week + i)
+            if d < today or d > last:
+                row.append(("·", "m:noop"))
+                continue
+            lab = f"{d.day}.{d.month}" if d.day == 1 else str(d.day)
+            row.append((("✅" + lab) if d == d1 else lab, f"m:cd:{d:%Y%m%d}"))
+        rows.append(row)
+    rows.append([(t(L, "b_ndays", n=7), "m:nd:7"), (t(L, "b_ndays", n=14), "m:nd:14")])
+    nav = ([("◀️", f"m:cal:{page - 1}")] if page > 0 else []) + ([(t(L, "b_next3"), f"m:cal:{page + 1}")] if start + timedelta(days=21) <= last else [])
+    rows.append(nav)
+    text = t(L, "cal_end", n=E(st.get("n") or ""), d=dm(d1)) if d1 else t(L, "cal_start", n=E(st.get("n") or ""))
+    return text, TG.kb(rows)
+
+
 def _own_invoice(db, u: D.User, inv_id) -> tuple[D.Invoice, D.Shop] | None:
     inv = db.get(D.Invoice, int(inv_id)) if str(inv_id).isdigit() else None
     s = db.get(D.Shop, inv.shop_id) if inv else None
@@ -431,7 +469,8 @@ def on_message(db, msg: dict) -> None:
         bonus = BL.welcome(db, u)
         u.state = None
         db.commit()
-        TG.send(cid, t(L, "welcome") + "\n\n" + t(L, "price_note", price=money(BL.price(db))) + ("\n" + t(L, "bonus", a=money(bonus)) if bonus else ""), menu(L))
+        TG.send(cid, t(L, "welcome") + "\n\n" + t(L, "price_note", price=money(BL.price(db))) + ("\n" + t(L, "bonus", a=money(bonus)) if bonus else "")
+                + ("\n\n🛠 Admin menyusi: /admin" if ADM.allowed(u) else ""), menu(L))
         return
     if cmd == "/cancel":
         u.state = None
@@ -447,6 +486,9 @@ def on_message(db, msg: dict) -> None:
     elif cmd == "/id":
         db.commit()
         TG.send(cid, f"ID: <code>{u.tg_id}</code>")
+        return
+    elif cmd == "/admin" and ADM.allowed(u):
+        ADM.on_command(db, u, cid)
         return
     if key:
         u.state = None
@@ -464,6 +506,8 @@ def on_message(db, msg: dict) -> None:
             TG.send(cid, "Tilni tanlang / Выберите язык:", TG.kb([[("🇺🇿 O'zbekcha", "m:lang:uz"), ("🇷🇺 Русский", "m:lang:ru")]]))
         elif key == "m_new":
             start_new(db, u, cid)
+        return
+    if ADM.on_text(db, u, cid, text):
         return
     st = u.state or {}
     s = st.get("s")
@@ -552,6 +596,8 @@ def on_callback(db, cq: dict) -> None:
         ts_callback(db, u, cq, data)
     elif data.startswith("m:"):
         menu_callback(db, u, cq, data.split(":")[1:])
+    elif data.startswith("a:"):
+        ADM.on_callback(db, u, cq, data.split(":")[1:])
     else:
         TG.answer(cq["id"])
 
@@ -720,8 +766,35 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
             inv, _ = _own_invoice(db, u, arg)
             u.state = {"s": "new", "inv": inv.id, "n": inv.number}
             db.commit()
-            show(t(L, "pick_days", n=E(inv.number or "")), TG.kb([[(t(L, "b_ndays", n=d), f"m:nd:{d}") for d in (3, 7)], [(t(L, "b_ndays", n=d), f"m:nd:{d}") for d in (14, 30)],
-                                                                 [(t(L, "b_custom_dates"), "m:nd:c")]]))
+            show(*_calendar(u))
+        elif act == "noop":
+            TG.answer(cq["id"])
+        elif act == "cal" and (u.state or {}).get("inv") and arg.isdigit():
+            show(*_calendar(u, int(arg)))
+        elif act == "cd" and (u.state or {}).get("inv") and len(arg) == 8 and arg.isdigit():
+            st, today = u.state, datetime.now(TZ).date()
+            try:
+                day = date(int(arg[:4]), int(arg[4:6]), int(arg[6:]))
+            except ValueError:
+                return TG.answer(cq["id"], t(L, "a_bad"), True)
+            if day < today or day > today + timedelta(days=CAL_DAYS):
+                return TG.answer(cq["id"], t(L, "cal_bad"), True)
+            page = (day - _cal_first(today)).days // 21
+            if not st.get("d1"):                                      # birinchi bosish — boshlanish kuni
+                u.state = {**st, "s": "new", "d1": day.isoformat()}
+                db.commit()
+                return show(*_calendar(u, page))
+            df, dt = sorted((date.fromisoformat(st["d1"]), day))      # ikkinchi bosish — tugash kuni (tartibi farqsiz)
+            try:
+                df, dt, _, _ = TW.parse_window(df, dt, "00:00", "23:59", D.now())
+            except TW.ServiceError:
+                u.state = {k: v for k, v in st.items() if k != "d1"}
+                db.commit()
+                TG.answer(cq["id"], t(L, "cal_bad"), True)
+                return
+            u.state = {**{k: v for k, v in st.items() if k != "d1"}, "s": "new", "df": df.isoformat(), "dt": dt.isoformat()}
+            db.commit()
+            show(t(L, "pick_hours", df=dm(df), dt=dm(dt)), _hours_kb(L))
         elif act == "nd" and (u.state or {}).get("inv"):
             if arg == "c":
                 u.state = {**u.state, "s": "new_dates"}
