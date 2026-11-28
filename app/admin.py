@@ -349,7 +349,10 @@ async def uzum_login(request: Request, db=Depends(get_db), actor=Depends(auth)):
         raise bad(e) from None
     TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": "login"})
     db.commit()
-    return U.session_state(db, live=True)
+    state = U.session_state(db, live=True)
+    if not str(D.cfg(db).get("managerPhone") or "").strip():          # botda sotuvchiga ko'rsatiladigan menejer kontakti bo'sh qolmasin
+        D.set_cfg(db, {"managerPhone": str(state.get("email") or b.get("username") or "").strip()[:200]})
+    return state
 
 
 @router.post("/api/uzum/token")

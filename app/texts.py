@@ -35,12 +35,12 @@ T: dict[str, tuple[str, str]] = {
     "shops_none": ("Hali do'kon ulanmagan.", "Магазины ещё не подключены."),
     "b_addshop": ("➕ Do'kon ulash", "➕ Подключить магазин"),
     "addshop": ("🏪 <b>Do'konni ulash</b>\n\n1. Uzum seller kabinetida (seller.uzum.uz) <b>Sozlamalar → Xodimlar</b> bo'limini oching.\n"
-                "2. <b>{phone}</b> raqamini <b>«Menejer»</b> qilib qo'shing va unga <b>nakladnoylar</b> bilan ishlash ruxsatini bering.\n"
+                "2. <b>{phone}</b> ni <b>«Menejer»</b> qilib qo'shing va unga <b>nakladnoylar</b> bilan ishlash ruxsatini bering.\n"
                 "3. So'ng shu yerga <b>do'kon ID raqamini</b> yuboring (kabinet manzilidagi raqam, masalan <code>110414</code>).\n\nBekor qilish: /cancel",
                 "🏪 <b>Подключение магазина</b>\n\n1. В кабинете продавца Uzum (seller.uzum.uz) откройте <b>Настройки → Сотрудники</b>.\n"
-                "2. Добавьте номер <b>{phone}</b> как <b>«Менеджер»</b> и дайте доступ к <b>накладным</b>.\n"
+                "2. Добавьте <b>{phone}</b> как <b>«Менеджер»</b> и дайте доступ к <b>накладным</b>.\n"
                 "3. Затем отправьте сюда <b>ID магазина</b> (число из адреса кабинета, например <code>110414</code>).\n\nОтмена: /cancel"),
-    "no_phone": ("(raqam hali sozlanmagan — administratorga yozing)", "(номер ещё не настроен — напишите администратору)"),
+    "no_phone": ("(menejer kontakti hali sozlanmagan — administratorga yozing)", "(контакт менеджера ещё не настроен — напишите администратору)"),
     "shop_id_bad": ("Do'kon ID faqat raqamlardan iborat. Qayta yuboring yoki /cancel.", "ID магазина — только цифры. Отправьте ещё раз или /cancel."),
     "shop_ok": ("✅ Do'kon ulandi: <b>{name}</b>\n\nEndi «➕ Yangi kuzatuv» orqali nakladnoy uchun slot qidirishni boshlang.", "✅ Магазин подключён: <b>{name}</b>\n\nТеперь начните поиск слота через «➕ Новое отслеживание»."),
     "shop_card": ("🏪 <b>{name}</b> (ID {ext})\n\n🤖 Avto-taymslot: <b>{rule}</b>\nRejim: {mode}\nOldinga: {days} kun · Soatlar: {tf}–{tt}\n\n"
