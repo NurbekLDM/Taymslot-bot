@@ -43,6 +43,18 @@ def _build() -> FastAPI:
     def healthz():
         return {"ok": True}
 
+    if _VERCEL and os.getenv("ROUTE_DEBUG", "1") == "1":              # vaqtinchalik: Vercel ilovaga qaysi yo'lni berayotganini ko'rish
+        from starlette.exceptions import HTTPException as SHE
+        from starlette.responses import JSONResponse
+
+        @a.exception_handler(SHE)
+        async def _dbg(request, exc):
+            if exc.status_code != 404:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            h = {k: v for k, v in request.headers.items() if any(x in k for x in ("path", "uri", "url", "matched", "original", "invoke"))}
+            return JSONResponse({"detail": "Not Found", "path": request.scope.get("path"), "root_path": request.scope.get("root_path"),
+                                 "headers": sorted(request.headers.keys()), "hint": h}, status_code=404)
+
     return a
 
 
