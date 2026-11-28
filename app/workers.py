@@ -109,6 +109,13 @@ def tick(seconds: float, pause: float = 1.0) -> dict:
                 time.sleep(pause)
         finally:
             db.rollback()
+            try:                                                      # admin panel boshqa nusxada ochiladi: oxirgi tick bazadan ko'rinadi
+                row = db.get(D.Setting, "tick") or D.Setting(key="tick", value={})
+                row.value = {"at": D.iso(D.now()), "loops": loops, "total": int((row.value or {}).get("total") or 0) + state["checked"] - before}
+                db.add(row)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
             D.lease_drop(db, "tick", owner)
     return {"ok": True, "loops": loops, "checked": state["checked"] - before, "sent": sent}
 

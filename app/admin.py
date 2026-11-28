@@ -102,6 +102,7 @@ def stats(db=Depends(get_db), _=Depends(auth)):
         days.append({"day": f"{a:%d.%m}",
                      "bookings": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.created_at >= a, D.Booking.created_at < b)),
                      "users": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= a, D.User.created_at < b))})
+    tick = (getattr(db.get(D.Setting, "tick"), "value", None) or {}) if settings.serverless else None
     return {
         "users": cnt(select(func.count()).select_from(D.User)),
         "usersActive": cnt(select(func.count()).select_from(D.User).where(or_(D.User.balance > 0, D.User.is_unlimited.is_(True)), D.User.is_blocked.is_(False))),
@@ -121,7 +122,8 @@ def stats(db=Depends(get_db), _=Depends(auth)):
         "eventsFailed": cnt(select(func.count()).select_from(D.Event).where(D.Event.status == "FAILED", D.Event.created_at >= now - timedelta(days=1))),
         "days": days, "writesEnabled": bool(c.get("writesEnabled")), "enabled": bool(c.get("enabled", True)),
         "uzum": U.session_state(db), "uzumMode": settings.uzum_mode, "telegram": settings.telegram_mode,
-        "workers": {"fastAt": D.iso(WK.state["fast_at"]), "syncAt": D.iso(WK.state["sync_at"]), "checked": WK.state["checked"], "slow": round(TW._slow["f"], 2)},   # noqa: SLF001
+        "workers": {"fastAt": tick.get("at"), "syncAt": tick.get("at"), "checked": tick.get("total") or 0, "slow": 1.0} if tick is not None else
+                   {"fastAt": D.iso(WK.state["fast_at"]), "syncAt": D.iso(WK.state["sync_at"]), "checked": WK.state["checked"], "slow": round(TW._slow["f"], 2)},   # noqa: SLF001
     }
 
 

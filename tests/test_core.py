@@ -373,6 +373,8 @@ def test_tick_lease_blocks_second_runner(env):
     assert not D.lease_take(env.db, "tick", "third", 60)
     D.lease_drop(env.db, "tick", "other")
     assert WK.tick(0.1, pause=0.05).get("loops", 0) >= 1
+    env.db.expire_all()
+    assert env.db.get(D.Setting, "tick").value["at"]                       # oxirgi tick vaqti bazada (admin panel uchun)
 
 
 def test_cron_and_webhook_need_secret(env):
