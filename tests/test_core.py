@@ -644,3 +644,20 @@ def test_watch_check_feeds_statistics_and_confirm_shows_it(env):
     for data in (f"m:ni:{inv.id}", "m:nd:7", "m:nh:0", "m:nm:W"):
         _tap(env, data)
     assert "📊" in next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))
+
+
+def test_bot_admin_diagnostics_reads_uzum_live(env, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "admin_telegram_ids", {1001})
+    _tap(env, "a:diag")
+    assert any(f"a:dg:{env.shop.id}" == x["callback_data"] for row in _kb(env) for x in row)
+    _tap(env, f"a:dg:{env.shop.id}")
+    text = next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))
+    assert "CREATED × 2" in text and "slot kutyapti" in text and "bo'sh: 3 ta" in text and not env.fake.sets
+    env.fake.fail["list"] = "403"
+    _tap(env, f"a:dg:{env.shop.id}")
+    assert "HTTP 403" in next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))
+    env.fake.fail.clear()
+    mk(env)
+    _tap(env, "a:dw")
+    assert "Faol kuzatuvlar</b>: 1 ta" in next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))

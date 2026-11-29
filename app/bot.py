@@ -364,7 +364,11 @@ def _wizard_invoices(db, u: D.User, s: D.Shop) -> tuple[str, dict]:
         return err(L, TW.api_error(e).code), TG.kb([[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
     invs = AU.pickable_invoices(db, s, 12)
     if not invs:
-        return t(L, "no_inv", shop=E(s.name or "")), TG.kb([[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
+        seen = list(db.scalars(select(D.Invoice).where(D.Invoice.shop_id == s.id)))
+        created = [i for i in seen if i.status == "CREATED"]
+        why = t(L, "no_inv_why", total=len(seen), created=len(created), locked=sum(1 for i in created if not (i.updates_left or 0) > 0),
+                watched=sum(1 for i in created if AU.has_open_watch(db, s.id, i.external_id)))
+        return t(L, "no_inv", shop=E(s.name or "")) + "\n\n" + why, TG.kb([[(t(L, "b_refresh"), f"m:nw:{s.id}")]])
 
     def label(i: D.Invoice) -> str:                                   # sloti bor akt: hozirgi sanasi ko'rinadi (surish)
         if i.reserved_from is not None:

@@ -240,6 +240,8 @@ T.update({
     "b_plus": ("+{n} kun", "+{n} дн."),
     "b_go": ("🚀 Boshlash", "🚀 Начать"), "b_go_move": ("🚀 Surishni boshlash", "🚀 Начать перенос"),
     "b_edit_days": ("✏️ Kunlarni o'zgartirish", "✏️ Изменить дни"), "b_cancel": ("✖️ Bekor", "✖️ Отмена"),
+    "no_inv_why": ("Kabinetda ko'rilgan nakladnoylar: {total} ta · «Yaratilgan» holatda: {created} ta · shundan o'zgartirish imkoniyati qolmagani: {locked} ta · allaqachon kuzatuvda: {watched} ta.",
+                   "Накладных в кабинете: {total} · в статусе «Создана»: {created} · из них без оставшихся изменений: {locked} · уже отслеживаются: {watched}."),
     "e_NO_MONEY": ("Balans yetarli emas. «💰 Balans» bo'limida to'ldiring.", "Недостаточно средств. Пополните в разделе «💰 Баланс»."),
     "e_PLAN_REQUIRED": ("Xizmat siz uchun yopiq. Administratorga murojaat qiling.", "Сервис для вас закрыт. Обратитесь к администратору."),
 })

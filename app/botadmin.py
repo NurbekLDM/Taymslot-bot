@@ -47,7 +47,8 @@ def home(db) -> tuple[str, dict]:
     c = D.cfg(db)
     return ("🛠 <b>Admin menyusi</b>\n\n"
             f"Xizmat: {_on(c.get('enabled', True))}\nBand qilish: {_on(c.get('writesEnabled'))}\n1 ta surish: <b>{money(BL.price(db))} so'm</b>",
-            TG.kb([[("⚙️ Sozlamalar", "a:set"), ("📊 Statistika", "a:stats")], [("👥 Foydalanuvchini topish", "a:find"), ("🆕 Oxirgilar", "a:last")]]))
+            TG.kb([[("⚙️ Sozlamalar", "a:set"), ("📊 Statistika", "a:stats")], [("👥 Foydalanuvchini topish", "a:find"), ("🆕 Oxirgilar", "a:last")],
+                   [("🔎 Diagnostika", "a:diag")]]))
 
 
 def settings_view(db) -> tuple[str, dict]:
@@ -99,6 +100,86 @@ def user_view(db, x: D.User) -> tuple[str, dict]:
                         [("🔄 Yangilash", f"a:u:{x.id}"), ("⬅️ Orqaga", "a:home")]])
 
 
+def diag_home(db) -> tuple[str, dict]:
+    shops = list(db.scalars(select(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None)).order_by(D.Shop.id.desc()).limit(12)))
+    rows = [[(f"🏪 {(s.name or s.external_id)[:26]} · {s.external_id}", f"a:dg:{s.id}")] for s in shops]
+    rows += [[("⚠️ Kuzatuvlar va xatolar", "a:dw")], [("⬅️ Orqaga", "a:home")]]
+    return ("🔎 <b>Diagnostika</b>\n\nDo'konni tanlang — Uzum'dan nakladnoylar va slotlar <b>hozir</b> o'qib ko'riladi (faqat o'qish, hech narsa band qilinmaydi)."
+            + ("" if shops else "\n\nUlangan do'kon yo'q."), TG.kb(rows))
+
+
+def _uzum_error(e: Exception) -> str:
+    kind, msg = TW.classify(e)
+    status = getattr(e, "status", None)
+    return f"❌ {E(kind)}" + (f" · HTTP {status}" if status else "") + f"\n<code>{E(str(msg)[:300])}</code>"
+
+
+def diag_shop(db, shop: D.Shop) -> tuple[str, dict]:
+    """Jonli tekshiruv: Uzum nakladnoylar ro'yxati nima qaytaryapti va bot ularni qanday tushunyapti."""
+    from collections import Counter
+    out = [f"🔎 <b>{E(shop.name or '')}</b> · ID <code>{E(shop.external_id)}</code>", ""]
+    back = TG.kb([[("🔄 Qayta tekshirish", f"a:dg:{shop.id}"), ("⬅️ Orqaga", "a:diag")]])
+    try:
+        rows = U.invoice_page(db, shop.external_id, page=0, size=50)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        return "\n".join([*out, "<b>Nakladnoylar ro'yxati</b>", _uzum_error(e)]), back
+    out.append(f"<b>Nakladnoylar ro'yxati</b>: {len(rows)} ta (birinchi sahifa)")
+    if not rows:
+        out.append("Uzum bo'sh ro'yxat qaytardi. Menejer akkaunti shu do'konda nakladnoylarni ko'rmayapti yoki nakladnoy yo'q.")
+        return "\n".join(out), back
+    out.append("Holatlar: " + ", ".join(f"{E(k or '?')} × {n}" for k, n in Counter(TW.inv_status(r) for r in rows).most_common()))
+    out.append("Maydonlar: <code>" + E(", ".join(sorted(str(k) for k in rows[0]))[:500]) + "</code>")
+    out.append("")
+    usable = None
+    for r in rows[:8]:
+        res = TW.reserved(r)
+        rem = r.get("remainingAmountOfUpdates", "yo'q")
+        problem = TW.invoice_problem(r)
+        movable = problem == "ALREADY_RESERVED" and TW.inv_status(r) == "CREATED" and (TW.updates(r) or 0) > 0
+        verdict = "✅ slot kutyapti" if problem is None else "✅ surish mumkin" if movable else f"⛔ {problem}"
+        if usable is None and (problem is None or movable):
+            usable = r
+        out.append(f"№{E(str(r.get('invoiceNumber') or r.get('id')))} · {E(TW.inv_status(r) or '?')} · slot: "
+                   f"{TW.slot_label('uz', TW.parse_ts(res.get('timeFrom'))) if res and res.get('timeFrom') else '—'} · o'zgartirish: {E(str(rem))} · {verdict}")
+    out.append("")
+    if usable is None:
+        out.append("<b>Slotlar</b>: tekshirilmadi — bot ishlata oladigan nakladnoy topilmadi (yuqoridagi ⛔ sabablarga qarang).")
+        return "\n".join(out)[:3900], back
+    stock = usable.get("stock") if isinstance(usable.get("stock"), dict) else {}
+    try:
+        slots = U.time_slots_get(db, shop.external_id, str(usable.get("id")), stock.get("poolSource") or "FULLFILMENT",
+                                 TW.ms(D.now() + TW.SLOT_LEAD))
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        out += [f"<b>Slotlar</b> (№{E(str(usable.get('invoiceNumber') or usable.get('id')))})", _uzum_error(e)]
+        return "\n".join(out)[:3900], back
+    free = [s for s in slots if not isinstance(s.get("remainingCapacity"), int) or s["remainingCapacity"] > 0]
+    out.append(f"<b>Slotlar</b> (№{E(str(usable.get('invoiceNumber') or usable.get('id')))}): Uzum {len(slots)} ta qaytardi, bo'sh: {len(free)} ta")
+    if slots:
+        out.append("Maydonlar: <code>" + E(", ".join(sorted(str(k) for k in slots[0]))[:300]) + "</code>")
+        out += [f"• {TW.slot_label('uz', TW.parse_ts(s.get('timeFrom')), TW.parse_ts(s.get('timeTo')))} · qolgan: {E(str(s.get('remainingCapacity', '?')))}" for s in free[:6]]
+    return "\n".join(out)[:3900], back
+
+
+def diag_watches(db) -> tuple[str, dict]:
+    c = D.cfg(db)
+    out = ["⚠️ <b>Kuzatuvlar va xatolar</b>", "", f"Xizmat: {_on(c.get('enabled', True))} · Band qilish: {_on(c.get('writesEnabled'))}", ""]
+    ws = list(db.scalars(select(D.Watch).where(D.Watch.status.in_(TW.OPEN)).order_by(D.Watch.id.desc()).limit(8)))
+    out.append(f"<b>Faol kuzatuvlar</b>: {len(ws)} ta" + ("" if ws else " — hech kim kuzatuv yaratmagan"))
+    for w in ws:
+        last = (w.log or [{}])[-1]
+        out.append(f"#{w.id} №{E(w.invoice_number or '')} · {w.date_from:%d.%m}–{w.date_to:%d.%m} · {'🤖' if w.mode == 'BOOK' else '🔔'} · tekshiruv: {w.checks or 0}"
+                   + (f"\n   ❌ {E(w.last_error)}" if w.last_error else "") + (f"\n   {E(str(last.get('text'))[:160])}" if last.get("text") else ""))
+    bad = list(db.scalars(select(D.Audit).where(D.Audit.status == "failed").order_by(D.Audit.id.desc()).limit(6)))
+    out += ["", f"<b>Oxirgi xatolar</b>: {len(bad)} ta"]
+    out += [f"{D.aware(a.created_at).astimezone(TW.TZ):%d.%m %H:%M} · {E(a.action)} · {E((a.error or '')[:160])}" for a in bad]
+    stopped = list(db.scalars(select(D.Watch).where(D.Watch.status == "STOPPED").order_by(D.Watch.id.desc()).limit(4)))
+    if stopped:
+        out += ["", "<b>To'xtagan kuzatuvlar</b>"] + [f"#{w.id} №{E(w.invoice_number or '')} · {E(w.stop_code or '')}: {E((w.stop_message or '')[:140])}" for w in stopped]
+    return "\n".join(out)[:3900], TG.kb([[("🔄 Yangilash", "a:dw"), ("⬅️ Orqaga", "a:diag")]])
+
+
 def find_user(db, q: str) -> D.User | None:
     q = q.strip().lstrip("@")
     if not q:
@@ -141,6 +222,14 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         show(*settings_view(db))
     elif act == "stats":
         show(*stats_view(db))
+    elif act == "diag":
+        show(*diag_home(db))
+    elif act == "dw":
+        show(*diag_watches(db))
+    elif act == "dg" and arg.isdigit() and db.get(D.Shop, int(arg)) is not None:
+        TG.answer(cq["id"], "Uzum'dan o'qilmoqda…")
+        text, markup = diag_shop(db, db.get(D.Shop, int(arg)))
+        TG.send(cid, text, markup)
     elif act == "t" and arg in TOGGLES:
         cur = bool(D.cfg(db).get(arg, arg == "enabled"))
         if arg == "writesEnabled" and not cur and (len(p) < 3 or p[2] != "y"):     # yoqish — tasdiq bilan
