@@ -8,6 +8,7 @@ from app import auto as AU
 from app import billing as BL
 from app import bot as BOT
 from app import db as D
+from app import uzum as U
 from app import watcher as TW
 from app.fake_uzum import TZ, ms
 
@@ -697,3 +698,32 @@ def test_watches_of_one_warehouse_share_one_slot_request(env):
     finally:
         TW.SLOT_CACHE_SECONDS = 0
         TW._slot_cache.clear()
+
+
+def test_bot_admin_logs_in_to_uzum_and_deletes_the_password_message(env, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "admin_telegram_ids", {1001})
+    seen = []
+    monkeypatch.setattr(U, "login", lambda db, n, p: seen.append((n, p)))
+    _tap(env, "a:uz")
+    assert any(x["callback_data"] == "a:ul" for row in _kb(env) for x in row)
+    _tap(env, "a:ul")
+    _msg(env, "+998901112233")
+    _msg(env, "s3cret pass")
+    assert seen == [("+998901112233", "s3cret pass")]
+    assert sum(1 for m, _ in env.tg.sent if m == "deleteMessage") == 2          # login ham, parol ham chatdan o'chirildi
+    assert not any("s3cret" in str(p) for _, p in env.tg.sent)
+    assert env.db.scalar(select(D.User).where(D.User.tg_id == 1001)).state is None
+    audits = list(env.db.scalars(select(D.Audit).where(D.Audit.action == "ADMIN_UZUM_CONNECT")))
+    assert len(audits) == 1 and "s3cret" not in str(audits[0].details)
+
+    def boom(db, n, p):
+        raise U.SessionExpired("Login yoki parol noto'g'ri", 401)
+    monkeypatch.setattr(U, "login", boom)
+    _tap(env, "a:ul")
+    _msg(env, "x")
+    _msg(env, "wrong")
+    assert "Kirib bo'lmadi" in next(p["text"] for m, p in reversed(env.tg.sent) if m == "sendMessage")
+    _msg(env, "/admin", uid=2002)                                              # admin bo'lmagan: menyu ochilmaydi
+    _tap(env, "a:ul", uid=2002)
+    assert (env.db.scalar(select(D.User).where(D.User.tg_id == 2002)).state or {}).get("s") != "adm_ul"

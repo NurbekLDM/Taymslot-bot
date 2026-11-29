@@ -1,6 +1,6 @@
 """Bot ichidagi admin menyusi (/admin) — faqat ADMIN_TELEGRAM_IDS dagilar uchun.
 Admin paneldagi sozlamalar, foydalanuvchi balansi/huquqlari va qisqa statistika. Har chaqiruvda admin ekani qayta tekshiriladi.
-Uzum login-paroli bu yerda so'ralmaydi: parolni Telegram orqali yuborish xavfsiz emas — u faqat admin panelda kiritiladi."""
+Uzum menejer akkauntiga kirish ham shu yerda: parol hech qayerda saqlanmaydi, logga yozilmaydi va parol yozilgan xabar darhol o'chiriladi."""
 from __future__ import annotations
 
 import html
@@ -48,7 +48,43 @@ def home(db) -> tuple[str, dict]:
     return ("🛠 <b>Admin menyusi</b>\n\n"
             f"Xizmat: {_on(c.get('enabled', True))}\nBand qilish: {_on(c.get('writesEnabled'))}\n1 ta surish: <b>{money(BL.price(db))} so'm</b>",
             TG.kb([[("⚙️ Sozlamalar", "a:set"), ("📊 Statistika", "a:stats")], [("👥 Foydalanuvchini topish", "a:find"), ("🆕 Oxirgilar", "a:last")],
-                   [("🔎 Diagnostika", "a:diag")]]))
+                   [("🔑 Uzum akkaunt", "a:uz"), ("🔎 Diagnostika", "a:diag")]]))
+
+
+UZ_STATUS = {"VALID": "✅ ulangan", "EXPIRED": "❌ sessiya tugagan — qayta kirish kerak", "NONE": "❌ ulanmagan"}
+
+
+def uzum_view(db) -> tuple[str, dict]:
+    """Umumiy menejer akkaunti holati (Uzum'dan jonli tekshiriladi)."""
+    try:
+        s = U.session_state(db, live=True)
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        s = {"status": "?", "error": str(e)[:200]}
+    out = ["🔑 <b>Uzum menejer akkaunti</b>", "", f"Holat: {UZ_STATUS.get(s.get('status'), E(str(s.get('status'))))}"]
+    if s.get("email"):
+        out.append(f"Akkaunt: <code>{E(str(s['email']))}</code>")
+    if s.get("shops") is not None:
+        out.append(f"Ko'rinadigan do'konlar: {s['shops']} ta")
+    exp = TW.parse_ts(s.get("expiresAt")) if s.get("expiresAt") else None
+    if exp:
+        out.append(f"Sessiya muddati: {exp.astimezone(TW.TZ):%d.%m.%Y %H:%M}" + (" · o'zi yangilanadi" if s.get("refreshable") else ""))
+    if s.get("error"):
+        out.append(f"Xato: <code>{E(str(s['error'])[:300])}</code>")
+    if s.get("source") == "env":
+        out += ["", "Token serverdagi UZUM_SELLER_TOKEN sozlamasidan olinmoqda — bu yerdan kirish uni almashtirmaydi."]
+    return "\n".join(out), TG.kb([[("🔑 Login-parol bilan kirish", "a:ul")], [("🔄 Qayta tekshirish", "a:uz"), ("⬅️ Orqaga", "a:home")]])
+
+
+def _forget(cid: int, mid: int | None) -> bool:
+    """Maxfiy ma'lumot yozilgan xabarni chatdan o'chirish."""
+    if not mid:
+        return False
+    try:
+        TG.api().call("deleteMessage", chat_id=cid, message_id=mid)
+        return True
+    except TG.TgError:
+        return False
 
 
 def settings_view(db) -> tuple[str, dict]:
@@ -233,6 +269,11 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         show(*settings_view(db))
     elif act == "stats":
         show(*stats_view(db))
+    elif act == "uz":
+        TG.answer(cq["id"], "Uzum'dan tekshirilmoqda…")
+        show(*uzum_view(db))
+    elif act == "ul":
+        ask({"s": "adm_ul"}, "🔑 <b>Uzum'ga kirish</b>\n\nMenejer akkauntining <b>loginini</b> yuboring (telefon raqami yoki email).")
     elif act == "diag":
         show(*diag_home(db))
     elif act == "dw":
@@ -277,7 +318,7 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         TG.answer(cq["id"], "Eskirgan tugma", True)
 
 
-def on_text(db, u: D.User, cid: int, text: str) -> bool:
+def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None) -> bool:
     """Admin holatidagi matn. -> True: xabar shu yerda ishlandi."""
     st = u.state or {}
     s = st.get("s") or ""
@@ -287,6 +328,31 @@ def on_text(db, u: D.User, cid: int, text: str) -> bool:
         u.state = None
         db.commit()
         return False
+    if s == "adm_ul":
+        login = text.strip()[:200]
+        _forget(cid, mid)
+        u.state = {"s": "adm_up", "n": login}
+        db.commit()
+        TG.send(cid, "Endi <b>parolni</b> yuboring.\n\nParol hech qayerda saqlanmaydi; xabaringiz o'qilishi bilan chatdan o'chiriladi.\n\nBekor qilish: /cancel")
+        return True
+    if s == "adm_up":
+        login, gone = str(st.get("n") or ""), _forget(cid, mid)              # avval o'chiriladi, keyin Uzum'ga yuboriladi
+        u.state = None
+        db.commit()
+        try:
+            U.login(db, login, text)
+        except Exception as e:  # noqa: BLE001
+            db.rollback()
+            TW.audit(db, None, "ADMIN_UZUM_CONNECT", "failed", _actor(u), {"via": "bot"}, error=str(getattr(e, "message", e))[:300])
+            db.commit()
+            TG.send(cid, "❌ Kirib bo'lmadi: " + E(str(getattr(e, "message", e))[:300]) + ("" if gone else "\n\n⚠️ Parol yozilgan xabarni o'zingiz o'chirib qo'ying."),
+                    TG.kb([[("🔁 Qayta urinish", "a:ul"), ("⬅️ Orqaga", "a:uz")]]))
+            return True
+        TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", _actor(u), {"via": "bot"})
+        db.commit()
+        TG.send(cid, "✅ Uzum akkaunti ulandi." + ("" if gone else "\n\n⚠️ Parol yozilgan xabarni o'zingiz o'chirib qo'ying."))
+        TG.send(cid, *uzum_view(db))
+        return True
     if s == "adm_set" and st.get("k") in FIELDS:
         k = st["k"]
         name, kind, lo, hi = FIELDS[k]

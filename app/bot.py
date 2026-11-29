@@ -553,7 +553,7 @@ def on_message(db, msg: dict) -> None:
         elif key == "m_new":
             start_new(db, u, cid)
         return
-    if ADM.on_text(db, u, cid, text):
+    if ADM.on_text(db, u, cid, text, msg.get("message_id")):
         return
     st = u.state or {}
     s = st.get("s")
