@@ -56,7 +56,7 @@ def observe(db, stock_id: str | None, slots: list[dict], now: datetime, force: b
                     db.add(SO(stock_id=stock_id, slot_from=f, slot_to=s.get("to"), seen_at=now, last_seen_at=now, initial=not steady))
         if t - _gc["at"] > 3600:
             _gc["at"] = t
-            db.execute(delete(SO).where(SO.seen_at < now - KEEP))
+            db.execute(delete(SO).where(SO.seen_at < now - KEEP).execution_options(synchronize_session=False))
 
 
 def summary(db, stock_id: str | None, df: date, dt: date, now: datetime, days: int = 7) -> dict | None:
