@@ -25,6 +25,8 @@ def env():
     U.set_transport(fake)
     TG.set_api(tg)
     TW._slow["f"] = 1.0
+    TW.SLOT_CACHE_SECONDS = 0                                          # testlar har tekshiruvda soxta Uzum'ni ko'rsin
+    TW._slot_cache.clear()
     TW._refused.clear()
     db = D.SessionLocal()
     user = D.User(tg_id=1001, name="Ali", lang="uz", balance=1_000_000, sub_until=D.now() + timedelta(days=30), trial_used=True)

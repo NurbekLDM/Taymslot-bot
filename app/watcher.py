@@ -38,7 +38,9 @@ FORBIDDEN_STOP = 3
 MAX_BACKOFF = timedelta(minutes=30)
 MAX_RATE_BACKOFF = timedelta(minutes=2)
 RATE_WARN = 3
-RATE_SLOWER, RATE_MAX_SLOW, RATE_EASE = 1.5, 4.0, 0.98
+RATE_SLOWER, RATE_MAX_SLOW, RATE_EASE = 1.5, 12.0, 0.98
+RATE_COOLDOWN = 15                                                # 429 dan keyin hamma tekshiruvlar shuncha soniya × sekinlashuv to'xtaydi (≤ 2 daqiqa)
+SLOT_CACHE_SECONDS = 4.0                                          # bitta do'kon + ombor uchun slotlar javobi shu vaqt ichida qayta ishlatiladi
 NEAR_DAYS = 4
 FBO_MIN_SECONDS = 3
 FBO_SPREAD = 0.2
@@ -331,12 +333,24 @@ def api_error(e: Exception) -> ServiceError:
 
 # ─── Uzum o'qishlari ────────────────────────────────────────────────────────────
 
+_slot_cache: dict[tuple, tuple[float, list[dict]]] = {}
+
+
 def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
     """BITTA so'rov: shu nakladnoy uchun bo'sh slotlar. timeFrom = so'rov jo'natilgan paytdagi hozir + 1 soat (yoki oyna boshi)."""
     first = window(w)[0]
+    # Bir do'kon + ombor + oyna boshi uchun javob bir xil: bir necha kuzatuv bitta so'rovni bo'lishadi (Uzum limiti tejaladi).
+    key = (shop.external_id, w.pool_source or "FULLFILMENT", w.stock_id, ms(first) // 3_600_000 if first > now + SLOT_LEAD else "now")
+    hit = _slot_cache.get(key) if w.stock_id and SLOT_CACHE_SECONDS > 0 else None
+    if hit is not None and _clock.monotonic() - hit[0] < SLOT_CACHE_SECONDS:
+        return [dict(s) for s in hit[1]]
     rows = U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
                             lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)))
     slots = [s for s in (_slot(r) for r in rows) if s["from"] and s["to"]]
+    if w.stock_id and SLOT_CACHE_SECONDS > 0:
+        if len(_slot_cache) > 500:
+            _slot_cache.clear()
+        _slot_cache[key] = (_clock.monotonic(), [dict(s) for s in slots])
     try:                                                              # statistika: qo'shimcha so'rovsiz, shu o'qilgan slotlardan
         from app import slotstats
         slotstats.observe(db, w.stock_id, slots, now)
@@ -470,6 +484,40 @@ def _speed(rate: bool) -> float:
     return _slow["f"]
 
 
+# 429 holati bazada saqlanadi: Vercel'da har chaqiruv yangi jarayon, xotiradagi sekinlashuv aks holda har 30 soniyada unutilardi.
+
+def rate_load(db) -> None:
+    v = getattr(db.get(D.Setting, "rate"), "value", None) or {}
+    try:
+        _slow["f"] = max(1.0, min(RATE_MAX_SLOW, float(v.get("f") or 1.0)))
+    except (TypeError, ValueError):
+        _slow["f"] = 1.0
+
+
+def rate_until(db) -> datetime | None:
+    v = getattr(db.get(D.Setting, "rate"), "value", None) or {}
+    return parse_ts(v.get("until")) if v.get("until") else None
+
+
+def rate_blocked(db, now: datetime) -> bool:
+    """Uzum yaqinda 429 qaytargan: bitta umumiy akkaunt, shuning uchun HAMMA fon so'rovlari kutadi."""
+    until = rate_until(db)
+    return until is not None and now < until
+
+
+def rate_save(db, until: datetime | None = None) -> None:
+    row = db.get(D.Setting, "rate")
+    if row is None:
+        row = D.Setting(key="rate", value={})
+        db.add(row)
+    row.value = {"f": round(_slow["f"], 3), "until": iso(until) if until else (row.value or {}).get("until")}
+
+
+def rate_hit(db, now: datetime) -> None:
+    f = _speed(True)
+    rate_save(db, now + timedelta(seconds=min(MAX_RATE_BACKOFF.total_seconds(), RATE_COOLDOWN * f)))
+
+
 def _after(d: timedelta) -> str:
     s = max(1, round(d.total_seconds()))
     return f"{s} soniyadan" if s < 90 else f"{round(s / 60)} daqiqadan"
@@ -585,6 +633,7 @@ def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dic
         db.rollback()
         log.info("kuzatuv %s: band qilish allaqachon jarayonda / bajarilgan — hech narsa yuborilmadi", w.id)
         return "duplicate"
+    _slot_cache.clear()                                               # yozuvdan keyin eski slotlar ro'yxati yaroqsiz
     try:
         U.time_slot_set(db, shop.external_id, w.invoice_external_id, stock_id, w.pool_source, ms(slot["from"]))
     except Exception as e:  # noqa: BLE001
@@ -802,7 +851,7 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
         kind, msg = classify(e)
         out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "error")
         if kind == "rate":
-            _speed(True)
+            rate_hit(db, now)
         if kind in ("auth", "cabinet") and (w.failures or 0) >= DOWN_AFTER:
             emit(db, w.user_id, "TIMESLOT_INACTIVE", {"watchId": w.id, "shop": shop.name, "invoice": w.invoice_number, "code": kind.upper()},
                  f"tsdown:{shop.id}:{now.astimezone(TZ):%Y-%m-%d}")

@@ -132,7 +132,10 @@ def diag_shop(db, shop: D.Shop) -> tuple[str, dict]:
     out.append("Maydonlar: <code>" + E(", ".join(sorted(str(k) for k in rows[0]))[:500]) + "</code>")
     out.append("")
     usable = None
-    for r in rows[:8]:
+    created = [r for r in rows if TW.inv_status(r) == "CREATED"]
+    out.append("Bot faqat «CREATED» holatdagi nakladnoylar bilan ishlaydi — slot so'rovi faqat ular uchun yuboriladi:" if created
+               else "«CREATED» holatdagi nakladnoy yo'q — bot ishlaydigan narsa topilmadi.")
+    for r in created[:8]:
         res = TW.reserved(r)
         rem = r.get("remainingAmountOfUpdates", "yo'q")
         problem = TW.invoice_problem(r)
@@ -148,6 +151,10 @@ def diag_shop(db, shop: D.Shop) -> tuple[str, dict]:
         return "\n".join(out)[:3900], back
     stock = usable.get("stock") if isinstance(usable.get("stock"), dict) else {}
     try:
+        if TW.rate_blocked(db, D.now()):
+            wait = max(1, int((TW.rate_until(db) - D.now()).total_seconds()))
+            out.append(f"<b>Slotlar</b>: hozir so'ralmadi — Uzum yaqinda 429 (so'rovlar limiti) qaytargan, bot yana {wait} soniya kutadi.")
+            return "\n".join(out)[:3900], back
         slots = U.time_slots_get(db, shop.external_id, str(usable.get("id")), stock.get("poolSource") or "FULLFILMENT",
                                  TW.ms(D.now() + TW.SLOT_LEAD))
     except Exception as e:  # noqa: BLE001
@@ -164,7 +171,11 @@ def diag_shop(db, shop: D.Shop) -> tuple[str, dict]:
 
 def diag_watches(db) -> tuple[str, dict]:
     c = D.cfg(db)
-    out = ["⚠️ <b>Kuzatuvlar va xatolar</b>", "", f"Xizmat: {_on(c.get('enabled', True))} · Band qilish: {_on(c.get('writesEnabled'))}", ""]
+    out = ["⚠️ <b>Kuzatuvlar va xatolar</b>", "", f"Xizmat: {_on(c.get('enabled', True))} · Band qilish: {_on(c.get('writesEnabled'))}"]
+    rate = getattr(db.get(D.Setting, "rate"), "value", None) or {}
+    until = TW.rate_until(db)
+    left = int((until - D.now()).total_seconds()) if until else 0
+    out += [f"Uzum limiti (429): sekinlashuv ×{float(rate.get('f') or 1):.1f}" + (f" · pauza yana {left} s" if left > 0 else " · pauza yo'q"), ""]
     ws = list(db.scalars(select(D.Watch).where(D.Watch.status.in_(TW.OPEN)).order_by(D.Watch.id.desc()).limit(8)))
     out.append(f"<b>Faol kuzatuvlar</b>: {len(ws)} ta" + ("" if ws else " — hech kim kuzatuv yaratmagan"))
     for w in ws:

@@ -24,7 +24,7 @@ LANE_MAX = 20
 def fast_once(db, c: dict, until: float | None = None) -> None:
     """Muddati kelgan kuzatuvlar, eng oldin muddati kelgani birinchi. Bitta umumiy sessiya — bitta lane; pacer so'rovlar oralig'ini saqlaydi."""
     state["fast_at"] = D.now()
-    if not c.get("enabled", True):
+    if not c.get("enabled", True) or TW.rate_blocked(db, D.now()):   # 429 dan keyingi pauza: Uzum'ga hech narsa yuborilmaydi
         return
     U.pacer.configure(gap_ms=c.get("fboSessionGapMs"), max_rps=c.get("fboMaxRps"))
     for wid in TW.due_ids(db, D.now(), LANE_MAX):
@@ -38,7 +38,7 @@ def sync_once(db, c: dict, until: float | None = None) -> None:
     """Har do'kon invoiceSyncSeconds da bir marta: yangi nakladnoylar → avto-kuzatuv yoki Telegram savoli. Sessiya ham shu yerda yangilanadi."""
     state["sync_at"] = D.now()
     U.refresh_due(db)
-    if not c.get("enabled", True) or not U.token(db):
+    if not c.get("enabled", True) or not U.token(db) or TW.rate_blocked(db, D.now()):
         return
     every = timedelta(seconds=max(30, int(c.get("invoiceSyncSeconds") or 120)))
     now = D.now()
@@ -93,6 +93,7 @@ def tick(seconds: float, pause: float = 1.0) -> dict:
             return {"ok": True, "busy": True}
         try:
             BOT.remind_expiring(db)
+            TW.rate_load(db)                                          # oldingi chaqiruvlarda to'plangan sekinlashuv
             while True:
                 loops += 1
                 try:
@@ -113,6 +114,7 @@ def tick(seconds: float, pause: float = 1.0) -> dict:
                 row = db.get(D.Setting, "tick") or D.Setting(key="tick", value={})
                 row.value = {"at": D.iso(D.now()), "loops": loops, "total": int((row.value or {}).get("total") or 0) + state["checked"] - before}
                 db.add(row)
+                TW.rate_save(db)
                 db.commit()
             except Exception:  # noqa: BLE001
                 db.rollback()

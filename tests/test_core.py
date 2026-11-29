@@ -661,3 +661,39 @@ def test_bot_admin_diagnostics_reads_uzum_live(env, monkeypatch):
     mk(env)
     _tap(env, "a:dw")
     assert "Faol kuzatuvlar</b>: 1 ta" in next(p["text"] for _, p in reversed(env.tg.sent) if p.get("reply_markup"))
+
+
+# ─── 429: pauza bazada, slotlar javobi bo'lishiladi ─────────────────────────────
+
+def test_429_pauses_everything_and_survives_a_new_process(env):
+    from app import workers as WK
+    w = mk(env)
+    env.fake.fail["get"] = "429"
+    assert TW.check(env.db, w) in ("error", "retry") and TW.rate_blocked(env.db, D.now())
+    stored = env.db.get(D.Setting, "rate").value["f"]
+    assert stored > 1
+    env.fake.fail.clear()
+    n = len(env.fake.gets)
+    w.next_check_at = D.now() - timedelta(seconds=1)
+    env.db.commit()
+    WK.fast_once(env.db, D.cfg(env.db))                                    # pauza: Uzum'ga hech narsa yuborilmaydi
+    assert len(env.fake.gets) == n
+    TW._slow["f"] = 1.0                                                    # yangi jarayon (Vercel'da keyingi chaqiruv)
+    TW.rate_load(env.db)
+    assert TW._slow["f"] == stored
+    row = env.db.get(D.Setting, "rate")
+    row.value = {**row.value, "until": D.iso(D.now() - timedelta(seconds=1))}
+    env.db.commit()
+    WK.fast_once(env.db, D.cfg(env.db))                                    # pauza tugadi → tekshiruv davom etadi
+    assert len(env.fake.gets) == n + 1
+
+
+def test_watches_of_one_warehouse_share_one_slot_request(env):
+    TW.SLOT_CACHE_SECONDS = 60
+    try:
+        a, b = mk(env), mk(env, inv="8006")
+        assert TW.check(env.db, a) == "found" and TW.check(env.db, b) == "found"
+        assert len(env.fake.gets) == 1
+    finally:
+        TW.SLOT_CACHE_SECONDS = 0
+        TW._slot_cache.clear()
