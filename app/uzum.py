@@ -137,6 +137,16 @@ class CabinetPacer:
         self._local.low = on
 
     @contextmanager
+    def rush(self) -> Iterator[None]:
+        """Band qilish yo'li: shu oqimning so'rovlari navbatning boshiga o'tadi va so'rovlar orasidagi kutishsiz jo'natiladi."""
+        prev = getattr(self._local, "rush", False)
+        self._local.rush = True
+        try:
+            yield
+        finally:
+            self._local.rush = prev
+
+    @contextmanager
     def slot(self, key: str) -> Iterator[None]:
         wait = self._acquire(key)
         try:
@@ -149,7 +159,8 @@ class CabinetPacer:
                 self._cv.notify_all()
 
     def _acquire(self, key: str) -> float:
-        me = (1 if getattr(self._local, "low", False) else 0, next(self._tickets))
+        rush = getattr(self._local, "rush", False)
+        me = (-1 if rush else 1 if getattr(self._local, "low", False) else 0, next(self._tickets))
         with self._cv:
             q = self._queue.setdefault(key, [])
             heapq.heappush(q, me)
@@ -160,6 +171,9 @@ class CabinetPacer:
                 del self._queue[key]
             self._busy.add(key)
             now = time.monotonic()
+            if rush:                                                  # kutishsiz; keyingi oddiy so'rov esa odatdagi oraliqni saqlaydi
+                self._next[key] = now + self.gap
+                return 0.0
             start = max(now, self._next.get(key, 0.0))
             if self.rps > 0:
                 start = max(start, self._global_next)

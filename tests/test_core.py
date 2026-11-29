@@ -727,3 +727,37 @@ def test_bot_admin_logs_in_to_uzum_and_deletes_the_password_message(env, monkeyp
     _msg(env, "/admin", uid=2002)                                              # admin bo'lmagan: menyu ochilmaydi
     _tap(env, "a:ul", uid=2002)
     assert (env.db.scalar(select(D.User).where(D.User.tg_id == 2002)).state or {}).get("s") != "adm_ul"
+
+
+def test_admin_is_told_when_a_slot_is_booked(env, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "admin_telegram_ids", {555})
+    D.set_cfg(env.db, {"writesEnabled": True})
+    env.db.commit()
+    w = mk(env, mode="BOOK")
+    assert TW.check(env.db, w) == "booked"
+    ev = env.db.scalar(select(D.Event).where(D.Event.type == "ADMIN_BOOKED"))
+    assert ev is not None and ev.user_id == 0 and ev.payload["tgId"] == 1001
+    env.tg.sent.clear()
+    BOT.dispatch(env.db)
+    mine = [p["text"] for m, p in env.tg.sent if m == "sendMessage" and p["chat_id"] == 555]
+    assert len(mine) == 1 and "Slot olindi" in mine[0] and "Yechildi" in mine[0]
+
+
+def test_booking_requests_skip_the_pacer_gap():
+    import time as _t
+    p = U.CabinetPacer()
+    p.configure(gap_ms=400, max_rps=0)
+    with p.slot("k"):
+        pass
+    t0 = _t.monotonic()
+    with p.rush():
+        with p.slot("k"):
+            pass
+        with p.slot("k"):
+            pass
+    assert _t.monotonic() - t0 < 0.15                                      # ikkala so'rov kutishsiz ketdi
+    t0 = _t.monotonic()
+    with p.slot("k"):
+        pass
+    assert _t.monotonic() - t0 > 0.3                                       # oddiy so'rov yana oraliqni saqlaydi

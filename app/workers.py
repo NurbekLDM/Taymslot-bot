@@ -19,6 +19,7 @@ log = logging.getLogger("taymslot.workers")
 stop = threading.Event()
 state = {"fast_at": None, "sync_at": None, "checked": 0}
 LANE_MAX = 20
+FAST_PAUSE = 0.25                                                  # muddati kelgan kuzatuv ko'pi bilan shuncha kutadi (doimiy jarayon; baza mahalliy bo'lsa arzon)
 
 
 def fast_once(db, c: dict, until: float | None = None) -> None:
@@ -63,7 +64,7 @@ def sync_once(db, c: dict, until: float | None = None) -> None:
 
 def fast_loop() -> None:
     U.pacer.background(True)                                          # foydalanuvchi tugmasi fon tekshiruvidan oldin o'tadi
-    while not stop.wait(1.0):
+    while not stop.wait(FAST_PAUSE):
         try:
             with D.SessionLocal() as db:
                 fast_once(db, D.cfg(db))

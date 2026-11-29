@@ -270,6 +270,15 @@ def emit(db, user_id: int, type_: str, payload: dict, dedupe: str) -> bool:
     return True
 
 
+def _notify_admin(db, w: W, shop: D.Shop, b: B, start, end, old_from=None, old_to=None) -> None:
+    """Slot olindi / surildi — adminlarga ham xabar (kim, qaysi do'kon, qancha yechildi)."""
+    user = db.get(D.User, w.user_id)
+    emit(db, 0, "ADMIN_BOOKED", {"shop": shop.name, "shopExt": shop.external_id, "invoice": w.invoice_number or w.invoice_external_id,
+                                 "slotFrom": iso(start), "slotTo": iso(end), "movedFrom": iso(old_from), "movedTo": iso(old_to),
+                                 "user": getattr(user, "name", None), "tgId": getattr(user, "tg_id", None), "price": int(b.price or 0),
+                                 "trigger": b.trigger}, f"admbook:{b.id}:{ms(start)}")
+
+
 def _notify(db, w: W, shop: D.Shop, type_: str, dedupe: str, **extra) -> None:
     emit(db, w.user_id, type_, {"watchId": w.id, "shop": shop.name, "shopId": shop.id, "invoice": w.invoice_number, **extra}, f"tsw:{w.id}:{dedupe}")
 
@@ -579,6 +588,7 @@ def _finish(db, w: W, b: B, shop: D.Shop, now: datetime, start, end, ref: str | 
                        else f"Band qilindi: {slot_label('uz', start, end)}"), now)
     audit(db, w, "TIMESLOT_BOOK", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "uzumRef": ref, "trigger": b.trigger, **extra})
     _notify(db, w, shop, "TIMESLOT_BOOKED", "booked", slotFrom=iso(start), slotTo=iso(end), trigger=b.trigger, **extra)
+    _notify_admin(db, w, shop, b, start, end, *((w.moving_from, w.moving_to) if moving(w) else ()))
     if row is not None and not moving(w) and D.cfg(db).get("seekEarlier"):   # standart: bot bitta nakladnoyga bir marta yozadi
         _seek_start(w, row, now)
 
@@ -592,7 +602,13 @@ def _release(b: B, code: str | None, err: str | None, now: datetime) -> None:
 # ─── band qilish ────────────────────────────────────────────────────────────────
 
 def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dict, now: datetime | None = None) -> str:
-    """JUST o'qilgan slot uchun bitta urinish. -> booked | stopped | duplicate | retry | taken | unconfirmed. Chaqiruvchi ruxsatlarni tekshirgan. Commit qiladi."""
+    """JUST o'qilgan slot uchun bitta urinish. -> booked | stopped | duplicate | retry | taken | unconfirmed. Chaqiruvchi ruxsatlarni tekshirgan. Commit qiladi.
+    Slot ko'ringan paytdan yozuvgacha har millisekund muhim: shu yo'ldagi Uzum so'rovlari navbatsiz va oraliq kutmasdan ketadi."""
+    with U.pacer.rush():
+        return _book(db, w, shop, slot, trigger=trigger, actor=actor, c=c, now=now)
+
+
+def _book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dict, now: datetime | None = None) -> str:
     now = now or _now()
     target = _target(w)
     if not moving(w) and db.scalar(select(B.id).where(B.shop_id == w.shop_id, B.target == target, B.status.in_(HELD), B.trigger != "MOVE").limit(1)) is not None:
@@ -774,6 +790,7 @@ def _move_check(db, w: W, b: B, shop: D.Shop, slot: dict, row: dict | None, now:
     _log(w, "moved", f"Ko'chirildi: {slot_label('uz', start, end)} (avval: {slot_label('uz', old_from, old_to)})", now)
     audit(db, w, "TIMESLOT_MOVE", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "previousFrom": iso(old_from), "previousTo": iso(old_to)})
     _notify(db, w, shop, "TIMESLOT_BOOKED", f"moved:{ms(start)}", slotFrom=iso(start), slotTo=iso(end), movedFrom=iso(old_from), movedTo=iso(old_to))
+    _notify_admin(db, w, shop, b, start, end, old_from, old_to)
     rem = updates(row)
     w.updates_left = rem
     if rem is None or rem <= 0:

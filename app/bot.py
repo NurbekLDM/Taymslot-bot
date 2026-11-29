@@ -195,6 +195,16 @@ def render_admin(ev: D.Event) -> str | None:
     p = ev.payload or {}
     if ev.type == "ADMIN_SESSION_DOWN":
         return f"🚨 <b>Uzum menejer sessiyasi ishlamayapti</b>\n{E(str(p.get('reason') or ''))}\nAdmin panel → Sozlamalar → Uzum ulanishi."
+    if ev.type == "ADMIN_BOOKED":
+        moved = p.get("movedFrom")
+        lines = ["✅ <b>" + ("Slot surildi" if moved else "Slot olindi") + f"</b>: №{E(str(p.get('invoice') or ''))}",
+                 f"🕒 {TW.slot_label('uz', TW.parse_ts(p.get('slotFrom')), TW.parse_ts(p.get('slotTo')))}"]
+        if moved:
+            lines.append(f"Avval: {TW.slot_label('uz', TW.parse_ts(moved), TW.parse_ts(p.get('movedTo')))}")
+        lines += [f"🏪 {E(str(p.get('shop') or ''))} (ID {E(str(p.get('shopExt') or ''))})",
+                  f"👤 {E(str(p.get('user') or '—'))} · <code>{p.get('tgId')}</code>",
+                  f"💰 Yechildi: {money(int(p.get('price') or 0))} so'm"]
+        return "\n".join(lines)
     if ev.type == "ADMIN_SHOP_CONNECTED":
         return f"🏪 Yangi do'kon ulandi: <b>{E(str(p.get('shop')))}</b> (ID {E(str(p.get('externalId')))})\nFoydalanuvchi: {E(str(p.get('user')))} · <code>{p.get('tgId')}</code>"
     return None
