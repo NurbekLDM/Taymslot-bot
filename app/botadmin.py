@@ -24,7 +24,7 @@ FIELDS = {
     "managerPhone": ("Menejer telefoni yoki emaili", str, 0, 200),
     "paymentText": ("To'lov ko'rsatmasi (botda «Balansni to'ldirish»)", str, 0, 2000),
     "supportContact": ("Yordam kontakti", str, 0, 200),
-    "fboIntervalSeconds": ("Tekshiruv oralig'i, soniya", int, 3, 120),
+    "fboIntervalSeconds": ("Tekshiruv oralig'i, soniya", int, 1, 120),
     "fboSessionGapMs": ("So'rovlar orasi, ms", int, 100, 10000),
     "invoiceSyncSeconds": ("Nakladnoylar sinxroni, soniya", int, 30, 3600),
 }

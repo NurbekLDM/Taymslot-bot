@@ -304,7 +304,7 @@ def audit_list(db=Depends(get_db), _=Depends(auth)):
 
 # ─── sozlamalar va Uzum ulanishi ────────────────────────────────────────────────
 
-EDITABLE = {"enabled": bool, "writesEnabled": bool, "fboIntervalSeconds": (3, 120), "fboSessionGapMs": (100, 10000), "fboMaxRps": (1, 50),
+EDITABLE = {"enabled": bool, "writesEnabled": bool, "fboIntervalSeconds": (1, 120), "fboSessionGapMs": (100, 10000), "fboMaxRps": (1, 50),
             "invoiceSyncSeconds": (30, 3600), "bookingPrice": (0, 10_000_000), "welcomeBonus": (0, 10_000_000), "managerPhone": str, "paymentText": str, "supportContact": str}
 
 

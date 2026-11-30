@@ -40,10 +40,10 @@ MAX_RATE_BACKOFF = timedelta(minutes=2)
 RATE_WARN = 3
 RATE_SLOWER, RATE_MAX_SLOW, RATE_EASE = 1.5, 12.0, 0.98
 RATE_COOLDOWN = 15                                                # 429 dan keyin hamma tekshiruvlar shuncha soniya × sekinlashuv to'xtaydi (≤ 2 daqiqa)
-SLOT_CACHE_SECONDS = 1.0                                          # bir xil so'rovli kuzatuvlar bitta javobni bo'lishadi; eng qisqa tekshiruv oralig'idan (3 s) ANCHA kichik bo'lsin — eskirgan slotga yozilmaydi
+SLOT_CACHE_SECONDS = 0.5                                          # bir xil so'rovli kuzatuvlar bitta javobni bo'lishadi; eng qisqa tekshiruv oralig'idan ANCHA kichik bo'lsin — eskirgan slotga yozilmaydi
 INVOICE_FRESH = timedelta(seconds=150)                            # sinxronlangan nakladnoy shu vaqtgacha «yangi»: yozishdan oldingi qayta o'qish (~0,4 s) tashlab ketiladi
 NEAR_DAYS = 4
-FBO_MIN_SECONDS = 3
+FBO_MIN_SECONDS = 1
 FBO_SPREAD = 0.2
 MAX_LOG = 30
 MAX_FOUND = 12
@@ -476,11 +476,11 @@ def _stop(db, w: W, shop: D.Shop, code: str, now: datetime, detail: str | None =
 
 
 def fbo_base(c: dict) -> int:
-    return max(3, min(120, int(c.get("fboIntervalSeconds") or 5)))
+    return max(1, min(120, int(c.get("fboIntervalSeconds") or 5)))
 
 
 def _interval(w: W, c: dict) -> timedelta:
-    """Har kuzatuvga qat'iy ±20 % tarqalish, hech qachon < 3 s."""
+    """Har kuzatuvga qat'iy ±20 % tarqalish, hech qachon < 1 s."""
     return timedelta(seconds=max(FBO_MIN_SECONDS, round(fbo_base(c) * (1 + FBO_SPREAD * (((w.id or 0) * 37) % 41 - 20) / 20), 2)))
 
 

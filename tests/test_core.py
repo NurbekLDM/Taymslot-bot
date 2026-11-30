@@ -352,7 +352,7 @@ def test_admin_api(env):
     assert r["balance"] == 1_050_000 and r["payments"][0]["kind"] == "TOPUP"
     r = c.post(f"/api/users/{uid}/flags", json={"isUnlimited": True}, headers=h).json()
     assert r["isUnlimited"] and r["plan"] == "Cheksiz"
-    assert c.post("/api/settings", json={"writesEnabled": True, "fboIntervalSeconds": 1}, headers=h).json() == {**c.get("/api/settings").json(), "writesEnabled": True, "fboIntervalSeconds": 3}
+    assert c.post("/api/settings", json={"writesEnabled": True, "fboIntervalSeconds": 0}, headers=h).json() == {**c.get("/api/settings").json(), "writesEnabled": True, "fboIntervalSeconds": 1}
 
 
 # ─── Vercel (serverless): cron tick, ijara qulfi, webhook ───────────────────────
