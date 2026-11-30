@@ -387,17 +387,19 @@ def siblings(db, wid: int, now: datetime | None = None) -> list[int]:
     return [i for i in ids if i != wid]
 
 
-def lanes(db, now: datetime | None = None) -> int:
-    """Nechta alohida so'rov «yo'lagi» bor: bitta so'rovni bo'lishadigan kuzatuvlar bitta yo'lak, ertaroq qidirayotgani — alohida."""
+def lanes(db, now: datetime | None = None) -> dict[int, int]:
+    """Har menejer akkauntida nechta alohida so'rov «yo'lagi» bor: bitta so'rovni bo'lishadigan kuzatuvlar bitta yo'lak, ertaroq qidirayotgani — alohida.
+    Uzum limiti akkauntga: akkaunt ko'p bo'lsa har birida yo'lak kam, tekshiruv tez."""
     now = now or _now()
-    keys: set = set()
+    keys: dict[int, set] = {}
     shops: dict = {}
     for w in db.scalars(select(W).where((W.status == "ACTIVE") | ((W.status == "BOOKED") & W.seek_earlier.is_(True)))):
         if w.shop_id not in shops:
             shops[w.shop_id] = db.get(D.Shop, w.shop_id)
         shop = shops[w.shop_id]
-        keys.add(("w", w.id) if shop is None or seeking(w) or not w.stock_id else _slot_key(w, shop, now))
-    return max(1, len(keys))
+        keys.setdefault((shop.session_id if shop is not None else None) or 1, set()).add(
+            ("w", w.id) if shop is None or seeking(w) or not w.stock_id else _slot_key(w, shop, now))
+    return {sid: len(k) for sid, k in keys.items()}
 
 
 def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
@@ -968,11 +970,11 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
                  f"tsdown:{shop.id}:{now.astimezone(TZ):%Y-%m-%d}")
             emit(db, 0, "ADMIN_SESSION_DOWN", {"reason": msg}, f"admdown:{now.astimezone(TZ):%Y-%m-%d}")
             if kind == "auth":
-                U.mark_dead(db, msg)
+                U.mark_dead(db, msg, shop.session_id or 1)
         db.commit()
         return out
     w.failures, w.forbidden_count, w.last_error = 0, 0, None
-    w.next_check_at = now + max(_interval(w, c), timedelta(seconds=REQ_GAP * int(c.get("_lanes") or 1))) * _speed(False)
+    w.next_check_at = now + max(_interval(w, c), timedelta(seconds=REQ_GAP * int((c.get("_lanes") or {}).get(shop.session_id or 1) or 1))) * _speed(False)
     if seek:
         return _earlier(db, w, shop, slots, c, now)
     ref = _refused.get(w.id)

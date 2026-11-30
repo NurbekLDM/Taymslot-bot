@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import func, select
 
 from app import db as D
 from app.config import settings
@@ -225,20 +226,49 @@ def jwt_expiry(token: str) -> datetime | None:
         return None
 
 
-def _row(db) -> D.UzumSession:
-    row = db.get(D.UzumSession, 1)
-    if row is None:
+def _row(db, sid: int = 1) -> D.UzumSession | None:
+    row = db.get(D.UzumSession, sid)
+    if row is None and sid == 1:
         row = D.UzumSession(id=1, status="NONE")
         db.add(row)
         db.flush()
     return row
 
 
-def token(db) -> str | None:
-    """Amaldagi token: .env dagi UZUM_SELLER_TOKEN, bo'lmasa saqlangan sessiya."""
-    if settings.uzum_seller_token:
+def token(db, sid: int | None = None) -> str | None:
+    """Akkaunt tokeni. 1-akkaunt uchun .env dagi UZUM_SELLER_TOKEN ustun."""
+    sid = sid or 1
+    if sid == 1 and settings.uzum_seller_token:
         return settings.uzum_seller_token
-    return _dec(_row(db).access_token)
+    row = _row(db, sid)
+    return _dec(row.access_token) if row is not None else None
+
+
+def rows(db) -> list[D.UzumSession]:
+    _row(db, 1)
+    return list(db.scalars(select(D.UzumSession).order_by(D.UzumSession.id)))
+
+
+def usable(db) -> list[int]:
+    """Ishlayotgan akkauntlar (tokeni bor, sessiyasi o'lmagan)."""
+    return [r.id for r in rows(db) if (r.id == 1 and settings.uzum_seller_token) or (r.access_token and r.status == "VALID")]
+
+
+def phone(db, sid: int | None) -> str:
+    row = _row(db, sid or 1)
+    v = (row.phone if row is not None else None) or (D.cfg(db).get("managerPhone") if (sid or 1) == 1 else None)
+    return str(v or "").strip()
+
+
+def sid_of(db, shop_ext: str) -> int:
+    """Do'kon qaysi akkaunt orqali ishlaydi."""
+    return db.scalar(select(D.Shop.session_id).where(D.Shop.external_id == str(shop_ext))) or 1
+
+
+def shop_count(db, sid: int) -> int:
+    """Akkauntga biriktirilgan (yoki ko'chib kelayotgan) faol do'konlar."""
+    eff = func.coalesce(D.Shop.move_to, D.Shop.session_id, 1)
+    return db.scalar(select(func.count()).select_from(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None), eff == sid)) or 0
 
 
 _checked: dict[str, tuple[datetime, dict]] = {}
@@ -269,81 +299,138 @@ def _token_request(form: dict) -> dict:
     return r.data
 
 
-def _store(db, d: dict, old_refresh: str | None = None) -> None:
-    row = _row(db)
+def _ident(info: dict) -> str | None:
+    v = info.get("accountId") or info.get("email") or info.get("sellerId")
+    return str(v)[:120] if v not in (None, "") else None
+
+
+def _digits(v: str | None) -> str:
+    return "".join(ch for ch in str(v or "") if ch.isdigit())[-9:]
+
+
+def _place(db, access: str, hint: str | None) -> tuple[int, bool, str | None]:
+    """Token qaysi qatorga tegishli: o'sha Uzum akkaunti allaqachon bor bo'lsa — o'sha (qayta kirish), bo'lmasa yangi qator. -> (id, yangi, ident)."""
+    ident = _ident(check_token(access))
+    all_rows = rows(db)
+    for r in all_rows:                                                # eski qatorlarning belgisi hali yozilmagan bo'lishi mumkin
+        tok = token(db, r.id) if r.ident is None else None
+        if tok:
+            try:
+                r.ident = _ident(check_token(tok))
+            except UzumError:
+                pass
+    for r in all_rows:
+        if (ident and r.ident == ident) or (r.ident is None and _digits(hint) and len(_digits(hint)) >= 7 and _digits(phone(db, r.id)) == _digits(hint)):
+            return r.id, False, ident
+    free = next((r for r in all_rows if r.status == "NONE" and not r.access_token and not (r.id == 1 and settings.uzum_seller_token)
+                 and shop_count(db, r.id) == 0), None)
+    if free is None:
+        free = D.UzumSession(id=max(r.id for r in all_rows) + 1, status="NONE")
+        db.add(free)
+        db.flush()
+    return free.id, True, ident
+
+
+def _store(db, d: dict, old_refresh: str | None = None, sid: int = 1, ident: str | None = None, hint: str | None = None) -> None:
+    row = _row(db, sid)
     exp = jwt_expiry(d["access_token"]) or (D.now() + timedelta(seconds=int(d.get("expires_in") or 28 * 86400)))
     row.access_token, row.refresh_token = _enc(d["access_token"]), _enc(d.get("refresh_token") or old_refresh)
     row.expires_at, row.status, row.error, row.refresh_failed_at, row.updated_at = exp, "VALID", None, None, D.now()
+    if ident:
+        row.ident = ident
+    if hint and not phone(db, sid):
+        row.phone = hint.strip()[:200]
     db.commit()
 
 
-def login(db, username: str, password: str) -> None:
-    """Admin panel: login/parol bilan ulash. Parol saqlanmaydi."""
-    _store(db, _token_request({"grant_type": "password", "username": username, "password": password}))
+def login(db, username: str, password: str, sid: int | None = None) -> tuple[int, bool]:
+    """Akkauntni login/parol bilan ulash. Parol saqlanmaydi. sid berilmasa: shu akkaunt bor bo'lsa — qayta kirish, bo'lmasa YANGI akkaunt. -> (id, yangi)."""
+    d = _token_request({"grant_type": "password", "username": username, "password": password})
+    new, ident = False, None
+    if sid is None:
+        sid, new, ident = _place(db, d["access_token"], username)
+    _store(db, d, sid=sid, ident=ident, hint=username)
+    return sid, new
 
 
-def import_token(db, access: str, refresh: str | None = None) -> None:
+def import_token(db, access: str, refresh: str | None = None, sid: int | None = None) -> tuple[int, bool]:
     access = access.strip().removeprefix("Bearer ").strip()
-    check_token(access)
-    _store(db, {"access_token": access, "refresh_token": (refresh or "").strip() or None})
+    new, ident = False, None
+    if sid is None:
+        sid, new, ident = _place(db, access, None)
+    else:
+        check_token(access)
+    _store(db, {"access_token": access, "refresh_token": (refresh or "").strip() or None}, sid=sid, ident=ident)
+    return sid, new
 
 
-def disconnect(db) -> None:
-    row = _row(db)
+def disconnect(db, sid: int = 1) -> None:
+    row = _row(db, sid)
+    if row is None:
+        return
     row.access_token = row.refresh_token = row.expires_at = None
     row.status, row.updated_at = "NONE", D.now()
     db.commit()
 
 
 def refresh_due(db) -> bool:
-    """Tugashidan 3 kun oldin refresh_token bilan yangilash. Muvaffaqiyatsiz bo'lsa 6 soatdan (token tirik) yoki 5 daqiqadan (o'lgan) keyin qayta."""
-    row = _row(db)
-    rt = _dec(row.refresh_token)
-    exp, now = D.aware(row.expires_at), D.now()
-    if not rt or exp is None or exp - now > REFRESH_BEFORE:
-        return False
-    failed = D.aware(row.refresh_failed_at)
-    if failed and now - failed < (timedelta(hours=6) if exp > now else timedelta(minutes=5)):
-        return False
-    try:
-        _store(db, _token_request({"grant_type": "refresh_token", "refresh_token": rt}), rt)
-        log.info("uzum sessiyasi yangilandi")
-        return True
-    except UzumError as e:
-        row.refresh_failed_at, row.error = now, e.message[:300]
-        db.commit()
-        log.warning("uzum sessiyasini yangilab bo'lmadi: %s", e.message)
-        return False
+    """Har akkaunt: tugashidan 3 kun oldin refresh_token bilan yangilash. Muvaffaqiyatsiz bo'lsa 6 soatdan (token tirik) yoki 5 daqiqadan (o'lgan) keyin qayta."""
+    done = False
+    for row in rows(db):
+        rt = _dec(row.refresh_token)
+        exp, now = D.aware(row.expires_at), D.now()
+        if not rt or exp is None or exp - now > REFRESH_BEFORE:
+            continue
+        failed = D.aware(row.refresh_failed_at)
+        if failed and now - failed < (timedelta(hours=6) if exp > now else timedelta(minutes=5)):
+            continue
+        try:
+            _store(db, _token_request({"grant_type": "refresh_token", "refresh_token": rt}), rt, sid=row.id)
+            log.info("uzum sessiyasi yangilandi (akkaunt %s)", row.id)
+            done = True
+        except UzumError as e:
+            row.refresh_failed_at, row.error = now, e.message[:300]
+            db.commit()
+            log.warning("uzum sessiyasini yangilab bo'lmadi (akkaunt %s): %s", row.id, e.message)
+    return done
 
 
-def mark_dead(db, msg: str) -> None:
-    row = _row(db)
-    if row.status != "EXPIRED":
+def mark_dead(db, msg: str, sid: int = 1) -> None:
+    row = _row(db, sid)
+    if row is not None and row.status != "EXPIRED":
         row.status, row.error, row.updated_at = "EXPIRED", msg[:300], D.now()
         db.commit()
 
 
-def session_state(db, live: bool = False) -> dict:
-    row = _row(db)
-    tok = token(db)
-    status = "NONE" if not tok else "VALID" if settings.uzum_seller_token and row.status == "NONE" else row.status
-    out = {"status": status, "expiresAt": D.iso(row.expires_at), "error": row.error, "refreshable": bool(row.refresh_token),
-           "source": "env" if settings.uzum_seller_token else "stored", "updatedAt": D.iso(row.updated_at), "shops": None}
+def session_state(db, live: bool = False, sid: int = 1) -> dict:
+    row = _row(db, sid)
+    tok = token(db, sid)
+    env = sid == 1 and bool(settings.uzum_seller_token)
+    status = "NONE" if not tok else "VALID" if env and row.status == "NONE" else row.status
+    out = {"id": sid, "phone": phone(db, sid), "status": status, "expiresAt": D.iso(row.expires_at), "error": row.error, "refreshable": bool(row.refresh_token),
+           "source": "env" if env else "stored", "updatedAt": D.iso(row.updated_at), "shops": None, "shopCount": shop_count(db, sid),
+           "moving": db.scalar(select(func.count()).select_from(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.move_to == sid)) or 0}
     if live and tok:
         try:
             info = check_token(tok)
             out["status"], out["error"] = "VALID", None
             out["email"] = info.get("email")
-            out["shops"] = len(list_shops(db))
-            if row.status != "VALID" and not settings.uzum_seller_token:
+            out["shops"] = len(list_shops(db, sid))
+            if row.status != "VALID" and not env:
                 row.status, row.error = "VALID", None
                 db.commit()
         except SessionExpired as e:
             out["status"], out["error"] = "EXPIRED", e.message
-            mark_dead(db, e.message)
+            mark_dead(db, e.message, sid)
         except UzumError as e:
             out["error"] = e.message
     return out
+
+
+def accounts(db, live: bool = False) -> list[dict]:
+    """Hamma akkauntlar holati (uzilgan va do'koni qolmaganlari ko'rsatilmaydi, 1-akkaunt har doim bor)."""
+    out = [session_state(db, live, r.id) for r in rows(db)]
+    return [a for a in out if a["id"] == 1 or a["status"] != "NONE" or a["shopCount"] or a["moving"]]
 
 
 # ─── kabinet chaqiruvlari ───────────────────────────────────────────────────────
@@ -351,11 +438,11 @@ def session_state(db, live: bool = False) -> dict:
 class Cabinet:
     """Bitta so'rov = pacer'ning bitta sloti. check_token natijasi 5 daqiqa keshlanadi, shuning uchun tekshiruv BITTA Uzum so'rovi."""
 
-    def __init__(self, db) -> None:
-        tok = token(db)
+    def __init__(self, db, sid: int | None = None) -> None:
+        tok = token(db, sid)
         if not tok:
             raise CabinetNotConnected("Uzum kabinet (menejer) ulanmagan")
-        self._tok, self.key, self._db = tok, _h(tok), db
+        self._tok, self.key, self._db, self.sid = tok, _h(tok), db, sid or 1
 
     def _ensure(self) -> None:
         c = _checked.get(self.key)
@@ -394,8 +481,8 @@ def _payload(data: Any) -> Any:
     return data.get("payload") if isinstance(data, dict) and "payload" in data else data
 
 
-def list_shops(db) -> list[dict]:
-    data = Cabinet(db).request("GET", "/api/seller/shop/")
+def list_shops(db, sid: int | None = None) -> list[dict]:
+    data = Cabinet(db, sid).request("GET", "/api/seller/shop/")
     data = _payload(data)
     out = []
     for s in data if isinstance(data, list) else []:
@@ -408,7 +495,7 @@ def list_shops(db) -> list[dict]:
 
 
 def invoice_page(db, shop_id: str, page: int = 0, size: int = 50) -> list[dict]:
-    data = _payload(Cabinet(db).request("GET", f"/api/seller/shop/{shop_id}/invoice", params={"page": page, "size": size}))
+    data = _payload(Cabinet(db, sid_of(db, shop_id)).request("GET", f"/api/seller/shop/{shop_id}/invoice", params={"page": page, "size": size}))
     if isinstance(data, dict):
         for k in ("content", "invoices", "items", "data"):
             if isinstance(data.get(k), list):
@@ -425,7 +512,7 @@ def time_slots_get(db, shop_id: str, invoice_id: str, pool_source: str, time_fro
     """timeFrom = so'rov haqiqatda jo'natilgan paytdagi «hozir + 1 soat» (chaqiruvchi callable berishi mumkin)."""
     def body():
         return {"invoiceIds": [_int(invoice_id)], "poolSource": pool_source, "timeFrom": int(time_from_ms() if callable(time_from_ms) else time_from_ms)}
-    data = _payload(Cabinet(db).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/get", body=body))
+    data = _payload(Cabinet(db, sid_of(db, shop_id)).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/get", body=body))
     if isinstance(data, dict):
         data = data.get("timeSlots")
     return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
@@ -434,5 +521,5 @@ def time_slots_get(db, shop_id: str, invoice_id: str, pool_source: str, time_fro
 def time_slot_set(db, shop_id: str, invoice_id: str, stock_id: str, pool_source: str, time_from_ms: int) -> dict:
     """YOZISH. Har set bitta remainingAmountOfUpdates sarflaydi; bekor qilish so'rovi yo'q."""
     body = {"timeFrom": int(time_from_ms), "invoiceIds": [_int(invoice_id)], "stockId": _int(stock_id), "poolSource": pool_source}
-    data = _payload(Cabinet(db).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/set", body=body))
+    data = _payload(Cabinet(db, sid_of(db, shop_id)).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/set", body=body))
     return data if isinstance(data, dict) else {}

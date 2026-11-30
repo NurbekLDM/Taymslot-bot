@@ -32,6 +32,8 @@ class FakeUzum:
         self.sets: list[dict] = []
         self.gets: list[dict] = []
         self.shops = {110414: "Sinov do'koni", 220002: "Ikkinchi do'kon"}
+        self.accounts: dict[str, int] = {}                           # token → akkaunt ID (har login — alohida akkaunt)
+        self.visible: dict[str, set[int]] = {}                       # token → ko'radigan do'konlar (yo'q bo'lsa — hammasi)
         stock = {"id": 77, "title": "Toshkent FBO ombori", "address": "Toshkent sh.", "poolSource": "FULLFILMENT"}
         self.invoices: dict[int, dict[int, dict]] = {
             110414: {
@@ -62,21 +64,25 @@ class FakeUzum:
     def send(self, method: str, url: str, *, headers: dict, params: dict | None = None, json=None, data: dict | None = None) -> Response:
         path = "/" + url.split("://", 1)[-1].split("/", 1)[-1]
         params, body = params or {}, json
+        tok = str((headers or {}).get("Authorization") or "").removeprefix("Bearer ").strip()
+        sees = self.visible.get(tok)
         if path.endswith("/api/auth/seller/check_token"):
             if self.fail.get("check") == "401":
                 return Response(401, {"error": "invalid_token"})
-            return Response(200, {"active": True, "exp": 2_600_000, "sellerId": 1, "accountId": 1, "email": "fake@example.test", "permissions": {}})
+            acc = self.accounts.setdefault(str((data or {}).get("token") or ""), len(self.accounts) + 1)
+            return Response(200, {"active": True, "exp": 2_600_000, "sellerId": 1, "accountId": acc, "email": f"fake{acc}@example.test", "permissions": {}})
         if path.endswith("/api/oauth/token"):
-            return Response(200, {"access_token": "fake-access-token", "refresh_token": "fake-refresh-token", "expires_in": 28 * 86400})
+            name = str((data or {}).get("username") or "")
+            return Response(200, {"access_token": "fake-access-token" + (f"-{name}" if name else ""), "refresh_token": "fake-refresh-token", "expires_in": 28 * 86400})
         if path == "/api/seller/shop/":
             self.calls.append((method, path))
-            return self._failure("shops") or Response(200, [{"id": i, "shopTitle": n} for i, n in self.shops.items()])
+            return self._failure("shops") or Response(200, [{"id": i, "shopTitle": n} for i, n in self.shops.items() if sees is None or i in sees])
         m = re.match(r"^/api/seller/shop/(\d+)/(invoice|v2/invoice/time-slot/get|v2/invoice/time-slot/set)$", path)
         if not m:
             return Response(404, {"errors": [{"code": "not-found", "message": "Not found"}]})
         self.calls.append((method, path))
         shop, route = int(m.group(1)), m.group(2)
-        if shop not in self.invoices:
+        if shop not in self.invoices or (sees is not None and shop not in sees):
             return Response(403, {"errors": [{"code": "forbidden-001", "message": "Shop is not available"}]})
         invs = self.invoices[shop]
         if route == "invoice":

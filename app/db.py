@@ -91,6 +91,8 @@ class Shop(Base):
     synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     sync_error: Mapped[str | None] = mapped_column(String(300))
     first_sync_done: Mapped[bool] = mapped_column(Boolean, default=False)
+    session_id: Mapped[int | None] = mapped_column(Integer)                     # qaysi menejer akkaunti orqali ishlaydi (None = 1)
+    move_to: Mapped[int | None] = mapped_column(Integer)                        # shu akkauntga ko'chirilmoqda: sotuvchi yangi raqamni menejer qilishi kutilmoqda
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 
@@ -215,9 +217,11 @@ class Audit(Base):
 
 
 class UzumSession(Base):
-    """Umumiy Uzum menejer akkaunti sessiyasi (bitta qator). Tokenlar Fernet bilan shifrlangan."""
+    """Uzum menejer akkaunti sessiyasi — har akkauntga bitta qator (Uzum limiti akkauntga: akkaunt ko'p bo'lsa tekshiruv tez). Tokenlar Fernet bilan shifrlangan."""
     __tablename__ = "uzum_session"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    phone: Mapped[str | None] = mapped_column(String(200))                      # sotuvchiga ko'rsatiladigan raqam/email («shuni Menejer qiling»)
+    ident: Mapped[str | None] = mapped_column(String(120))                      # Uzum'dagi akkaunt belgisi: bitta akkaunt ikki marta qo'shilmaydi
     access_token: Mapped[str | None] = mapped_column(Text)
     refresh_token: Mapped[str | None] = mapped_column(Text)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -300,7 +304,7 @@ def set_cfg(db, patch: dict) -> dict:
     return cfg(db)
 
 
-SCHEMA = 4                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
+SCHEMA = 5                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
 
 
 def _add_missing_columns() -> None:

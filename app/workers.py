@@ -9,6 +9,7 @@ from datetime import timedelta
 
 from sqlalchemy import select
 
+from app import accounts as AC
 from app import auto as AU
 from app import billing as BL
 from app import db as D
@@ -54,11 +55,12 @@ def sync_once(db, c: dict, until: float | None = None) -> None:
     """Har do'kon invoiceSyncSeconds da bir marta: yangi nakladnoylar → avto-kuzatuv yoki Telegram savoli. Sessiya ham shu yerda yangilanadi."""
     state["sync_at"] = D.now()
     U.refresh_due(db)
-    if not c.get("enabled", True) or not U.token(db) or TW.rate_blocked(db, D.now()):
+    if not c.get("enabled", True) or not U.usable(db) or TW.rate_blocked(db, D.now()):
         return
     every = timedelta(seconds=max(30, int(c.get("invoiceSyncSeconds") or 120)))
     now = D.now()
     shops = list(db.scalars(select(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None)).order_by(D.Shop.synced_at.is_(None).desc(), D.Shop.synced_at)))
+    seen: dict[int, set[str]] = {}
     for shop in shops:
         if stop.is_set() or (until is not None and time.monotonic() > until):
             break
@@ -67,6 +69,8 @@ def sync_once(db, c: dict, until: float | None = None) -> None:
         if BL.limits(db, db.get(D.User, shop.user_id)) is None:
             continue
         try:
+            if shop.move_to:                                          # sotuvchi yangi raqamni menejer qildimi?
+                AC.settle(db, shop, seen)
             AU.sync_shop(db, shop)
         except Exception as e:  # noqa: BLE001
             db.rollback()

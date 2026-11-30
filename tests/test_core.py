@@ -825,7 +825,7 @@ def test_watches_of_one_shop_and_warehouse_share_a_single_slot_request(env):
 def test_group_request_rotates_between_invoices_and_interval_follows_lanes(env, monkeypatch):
     a, b = mk(env), mk(env, inv="8006")
     monkeypatch.setattr(TW, "SLOT_CACHE_SECONDS", 5)
-    assert b.stock_id == a.stock_id and TW.lanes(env.db) == 1
+    assert b.stock_id == a.stock_id and TW.lanes(env.db) == {1: 1}
     seen = []
     for _ in range(4):
         TW._slot_cache.clear()
@@ -833,9 +833,103 @@ def test_group_request_rotates_between_invoices_and_interval_follows_lanes(env, 
         seen.append(wid)
         assert TW.check_one(env.db, wid, D.cfg(env.db)) is not None and set(TW.siblings(env.db, wid)) == {a.id, b.id} - {wid}
     assert seen[0] != seen[1] and seen[:2] == seen[2:]                # so'rov navbat bilan har nakladnoy nomidan ketadi
-    c = {**D.cfg(env.db), "fboIntervalSeconds": 1, "_lanes": 4}
+    c = {**D.cfg(env.db), "fboIntervalSeconds": 1, "_lanes": {1: 4}}
     TW._slot_cache.clear()
     now = D.now()
     TW.check(env.db, a, c, now)
     assert D.aware(a.next_check_at) - now >= timedelta(seconds=4.3)   # 4 yo'lak x 1,1 s: Uzum limitidan oshilmaydi
     TW._slot_cache.clear()
+
+
+# ─── bir nechta menejer akkaunt ─────────────────────────────────────────────────
+
+def _second_user(env):
+    u2 = D.User(tg_id=1002, name="Vali", lang="uz", balance=1_000_000, sub_until=D.now() + timedelta(days=30), trial_used=True)
+    env.db.add(u2)
+    env.db.flush()
+    s2 = D.Shop(user_id=u2.id, external_id="220002", name="Ikkinchi do'kon", first_sync_done=True)
+    env.db.add(s2)
+    env.db.commit()
+    return u2, s2
+
+
+def test_new_manager_account_takes_half_of_the_shops_after_the_seller_adds_it(env):
+    from app import accounts as AC
+    from app import workers as WK
+    D.set_cfg(env.db, {"managerPhone": "900000001", "invoiceSyncSeconds": 30})
+    u2, s2 = _second_user(env)
+    sid, new = U.login(env.db, "901112233", "pw")
+    assert (sid, new) == (2, True) and U.phone(env.db, 2) == "901112233" and U.usable(env.db) == [1, 2]
+    assert U.login(env.db, "901112233", "pw") == (2, False)                # o'sha akkaunt: qayta kirish, yangi qator emas
+    tok2 = U.token(env.db, 2)
+    env.fake.visible[tok2] = set()                                         # sotuvchi hali yangi raqamni menejer qilmagan
+    assert AC.rebalance(env.db) == 1 and AC.rebalance(env.db) == 0         # 2 do'kon → bittasi ko'chadi; qayta chaqirish hech narsa qilmaydi
+    assert s2.move_to == 2 and s2.session_id is None and env.shop.move_to is None
+    ev = events(env, "MANAGER_CHANGE")
+    assert len(ev) == 1 and ev[0].user_id == u2.id and ev[0].payload == {"old": "900000001", "new": "901112233", "shops": ["Ikkinchi do'kon"]}
+    text = BOT.render(env.db, ev[0], u2)[0]
+    assert "901112233" in text and "900000001" in text and "tezlashtirish" in text
+    WK.sync_once(env.db, D.cfg(env.db))
+    assert s2.session_id is None and U.sid_of(env.db, "220002") == 1       # ko'rinmaguncha eski akkaunt orqali ishlayveradi
+    env.fake.visible[tok2] = {220002}                                      # sotuvchi yangi raqamni qo'shdi
+    env.fake.visible["fake-token"] = {110414}                              # …va eskisini o'chirdi
+    s2.synced_at = env.shop.synced_at = None
+    env.db.commit()
+    WK.sync_once(env.db, D.cfg(env.db))
+    env.db.refresh(s2)
+    assert s2.session_id == 2 and s2.move_to is None and s2.sync_error is None and env.shop.sync_error is None
+    done = events(env, "MANAGER_MOVED")
+    assert len(done) == 1 and "900000001" in BOT.render(env.db, done[0], u2)[0]
+    assert AC.pick(env.db) == 1 and U.shop_count(env.db, 1) == 1 and U.shop_count(env.db, 2) == 1
+
+
+def test_new_shop_is_found_on_whichever_account_the_seller_added(env):
+    from app import accounts as AC
+    D.set_cfg(env.db, {"managerPhone": "900000001"})
+    U.login(env.db, "901112233", "pw")
+    tok2 = U.token(env.db, 2)
+    env.fake.visible["fake-token"], env.fake.visible[tok2] = {110414}, {220002}
+    assert AC.pick(env.db) == 2                                            # yangi do'konga eng bo'sh akkaunt raqami ko'rsatiladi
+    u2 = D.User(tg_id=1003, name="Sami", lang="uz", balance=1000, sub_until=D.now() + timedelta(days=30), trial_used=True)
+    env.db.add(u2)
+    env.db.commit()
+    shop = AU.connect_shop(env.db, u2, "220002")
+    assert shop.session_id == 2 and U.sid_of(env.db, "220002") == 2
+    AU.sync_shop(env.db, shop)                                             # so'rovlar 2-akkaunt tokeni bilan ketadi (1-akkaunt bu do'konni ko'rmaydi)
+    w = TW.create_watch(env.db, u2, shop, "8002", today(), today() + timedelta(days=5), "00:00", "23:59", "WATCH", actor="t") if env.fake.invoices[220002] else None
+    assert w is None and TW.lanes(env.db) == {}
+
+
+def test_each_account_has_its_own_request_budget(env):
+    _, s2 = _second_user(env)
+    env.fake.invoices[220002] = {9001: {**env.fake.invoices[110414][8002], "id": 9001}}
+    U.login(env.db, "901112233", "pw")
+    a = mk(env)
+    b = TW.create_watch(env.db, env.db.get(D.User, s2.user_id), s2, "9001", today(), today() + timedelta(days=5), "00:00", "23:59", "WATCH", actor="t")
+    assert TW.lanes(env.db) == {1: 2}                                      # bitta akkauntda ikki yo'lak: har biri 2,2 s da bir
+    s2.session_id = 2
+    env.db.commit()
+    assert TW.lanes(env.db) == {1: 1, 2: 1}                                # ikki akkauntda bittadan: har biri 1,1 s da bir
+    c = {**D.cfg(env.db), "fboIntervalSeconds": 1, "_lanes": TW.lanes(env.db)}
+    now = D.now()
+    TW.check(env.db, b, c, now)
+    assert timedelta(seconds=1) <= D.aware(b.next_check_at) - now < timedelta(seconds=1.4) and a.id != b.id
+
+
+def test_admin_adds_and_drains_manager_accounts(env):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    D.set_cfg(env.db, {"managerPhone": "900000001"})
+    u2, s2 = _second_user(env)
+    c, h = TestClient(app), {"X-Requested-With": "taymslot"}
+    assert c.post("/api/login", json={"login": "admin", "password": "admin-pass"}).status_code == 200
+    r = c.post("/api/uzum/login", json={"username": "901112233", "password": "pw"}, headers=h).json()
+    assert r["added"] is True and r["movedUsers"] == 1 and [a["id"] for a in r["accounts"]] == [1, 2] and r["accounts"][1]["moving"] == 1
+    r = c.post("/api/uzum/login", json={"username": "901112233", "password": "pw"}, headers=h).json()
+    assert r["added"] is False and r["movedUsers"] == 0
+    assert c.post("/api/uzum/accounts/2", json={"phone": "+998 90 111 22 33"}, headers=h).json()["accounts"][1]["phone"] == "+998 90 111 22 33"
+    r = c.post("/api/uzum/accounts/1/drain", json={}, headers=h).json()                             # 1-raqamdan butunlay voz kechish
+    env.db.expire_all()
+    assert r["movedUsers"] == 1 and env.shop.move_to == 2 and len(events(env, "MANAGER_CHANGE")) == 2
+    assert c.post("/api/uzum/disconnect", json={"id": 2}, headers=h).json()["accounts"][1]["status"] == "NONE"

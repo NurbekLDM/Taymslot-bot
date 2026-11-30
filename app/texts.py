@@ -106,6 +106,18 @@ T: dict[str, tuple[str, str]] = {
     "ev_sub_soon": ("⏳ Obunangiz {d} kundan keyin tugaydi. «💳 Obuna» bo'limida uzaytiring.", "⏳ Подписка закончится через {d} дн. Продлите в разделе «💳 Подписка»."),
     "ev_auto": ("🤖 <b>Yangi nakladnoy №{n}</b> — {shop}\nAvto-taymslot: kuzatuv yaratildi ({mode})\n📅 {df} – {dt}, {tf}–{tt}", "🤖 <b>Новая накладная №{n}</b> — {shop}\nАвто-таймслот: отслеживание создано ({mode})\n📅 {df} – {dt}, {tf}–{tt}"),
     "ev_topup": ("💰 Balansingiz to'ldirildi: <b>{a} so'm</b>\nBalans: {b} so'm", "💰 Баланс пополнен: <b>{a} сум</b>\nБаланс: {b} сум"),
+    "ev_mgr_change": ("⚡️ <b>Menejer raqamini almashtiring</b>\n\nBotni tezlashtirish uchun do'konlar bir nechta menejer akkauntiga taqsimlanmoqda — "
+                      "shunda slotlar tezroq tekshiriladi va tezroq band qilinadi.\n\nDo'kon: <b>{shops}</b>\n\n"
+                      "1. Uzum seller kabinetida <b>Sozlamalar → Xodimlar</b> bo'limida <b>{new}</b> ni <b>«Menejer»</b> qilib qo'shing va unga nakladnoylar ruxsatini bering.\n"
+                      "2. Bot yangi raqamni ko'rishi bilan sizga xabar beradi — shundan keyin eski <b>{old}</b> raqamini menejerlikdan o'chirib tashlang.\n\n"
+                      "Hozirgi kuzatuvlaringiz to'xtamaydi.",
+                      "⚡️ <b>Смените номер менеджера</b>\n\nЧтобы ускорить бота, магазины распределяются по нескольким аккаунтам менеджера — "
+                      "слоты проверяются и бронируются быстрее.\n\nМагазин: <b>{shops}</b>\n\n"
+                      "1. В кабинете продавца Uzum в разделе <b>Настройки → Сотрудники</b> добавьте <b>{new}</b> как <b>«Менеджер»</b> и дайте доступ к накладным.\n"
+                      "2. Как только бот увидит новый номер, он сообщит вам — после этого удалите старый номер <b>{old}</b> из менеджеров.\n\n"
+                      "Текущие отслеживания не останавливаются."),
+    "ev_mgr_moved": ("✅ <b>{shop}</b> do'koni yangi menejer raqamiga (<b>{new}</b>) o'tdi.\n\nEndi eski <b>{old}</b> raqamini menejerlikdan o'chirib tashlashingiz mumkin.",
+                     "✅ Магазин <b>{shop}</b> переведён на новый номер менеджера (<b>{new}</b>).\n\nТеперь старый номер <b>{old}</b> можно удалить из менеджеров."),
     "ev_grant": ("🎁 Obunangiz yangilandi. Amal qilish muddati: <b>{until}</b>", "🎁 Подписка обновлена. Действует до: <b>{until}</b>"),
     # tugmalar
     "b_book": ("✅ Band qilish", "✅ Забронировать"), "b_stop": ("⏹ To'xtatish", "⏹ Остановить"), "b_move": ("⏩ Ko'chirish → {s}", "⏩ Перенести → {s}"),

@@ -137,10 +137,11 @@ async settings(){
    <div class="mut">Har deploy'dan keyin bir marta bosing. Kuzatuvni har daqiqada /api/cron/tick ishga tushiradi.</div></div>`:'';
   const uz=u.status==='VALID'?chip('Ulangan','ok'):u.status==='NONE'?chip('Ulanmagan','bad'):chip('Sessiya tugagan','bad');
   $('#main').innerHTML=`<div class="two">
-  <div class="card"><h3 style="margin-top:0">Uzum menejer akkaunti ${uz}</h3>
-   <div class="mut">${u.email?esc(u.email)+' · ':''}${u.shops!=null?"ko'rinayotgan do'konlar: "+u.shops+' · ':''}tugash: ${dt(u.expiresAt)}${u.refreshable?' · o\'zi yangilanadi':''}${u.source==='env'?' · token .env dan':''}</div>${u.error?`<div>${chip(u.error,'bad')}</div>`:''}
-   <h3>Login va parol bilan ulash</h3><div class="rowf"><input id="ul" placeholder="Telefon yoki login" autocomplete="off"><input id="up" type="password" placeholder="Parol" autocomplete="new-password"><button class="b" onclick="uzLogin()">Ulash</button></div><div class="mut">Parol saqlanmaydi — faqat token (shifrlangan) saqlanadi.</div>
-   <h3>Yoki tokenni joylash</h3><textarea id="ut" placeholder="access token (seller.uzum.uz brauzer sessiyasidan)"></textarea><div class="rowf"><input id="ur" placeholder="refresh token (ixtiyoriy)" style="flex:1"><button class="g" onclick="uzToken()">Saqlash</button><button class="d" onclick="uzOff()">Uzish</button></div></div>
+  <div class="card"><h3 style="margin-top:0">Uzum menejer akkauntlari</h3>
+   <div class="mut">Har akkaunt Uzum'da soniyasiga ~1 so'rov ko'taradi: akkaunt ko'p bo'lsa slotlar tezroq tekshiriladi. Yangi akkaunt qo'shilganda do'konlar o'zi teng taqsimlanadi va ko'chadigan sotuvchilarga botda «yangi raqamni Menejer qiling» xabari boradi. Yangi do'kon eng bo'sh akkauntga tushadi.</div>
+   <div class="tw"><table><tr><th>#</th><th>Raqam (sotuvchiga ko'rsatiladi)</th><th>Holat</th><th>Do'konlar</th><th>Tugash</th><th></th></tr>${u.accounts.map(a=>`<tr><td>${a.id}</td><td><input id="ap_${a.id}" value="${esc(a.phone||'')}" style="width:140px"> <button onclick="uzPhone(${a.id})">Saqlash</button></td><td>${a.status==='VALID'?chip('Ulangan','ok'):a.status==='NONE'?chip('Ulanmagan','bad'):chip('Sessiya tugagan','bad')}${a.error?' '+chip(a.error,'bad'):''}</td><td>${a.shopCount}${a.moving?' · ko\'chib kelmoqda: '+a.moving:''}${a.shops!=null?' · ko\'radi: '+a.shops:''}</td><td>${dt(a.expiresAt)}${a.source==='env'?' · .env':''}</td><td><button onclick="uzDrain(${a.id})">Bo'shatish</button> <button class="d" onclick="uzOff(${a.id})">Uzish</button></td></tr>`).join('')}</table></div>
+   <h3>Akkaunt qo'shish yoki qayta kirish</h3><div class="rowf"><input id="ul" placeholder="Telefon yoki login" autocomplete="off"><input id="up" type="password" placeholder="Parol" autocomplete="new-password"><button class="b" onclick="uzLogin()">Ulash</button></div><div class="mut">Yangi akkaunt bo'lsa — qo'shiladi, bor akkaunt bo'lsa — sessiyasi yangilanadi. Parol saqlanmaydi — faqat token (shifrlangan) saqlanadi.</div>
+   <h3>Yoki tokenni joylash</h3><textarea id="ut" placeholder="access token (seller.uzum.uz brauzer sessiyasidan)"></textarea><div class="rowf"><input id="ur" placeholder="refresh token (ixtiyoriy)" style="flex:1"><button class="g" onclick="uzToken()">Saqlash</button><button onclick="uzRebalance()">Qayta taqsimlash</button></div></div>
   ${tg}
   <div class="card"><h3 style="margin-top:0">Xizmat</h3>
    <div class="rowf"><label><input id="s_enabled" type="checkbox" ${s.enabled?'checked':''}> Xizmat yoqilgan</label></div>
@@ -166,10 +167,14 @@ async function detach(id,uid){if(!confirm("Do'kon uzilsinmi? Faol kuzatuvlar to'
 async function stopW(id){if(!confirm("Kuzatuv to'xtatilsinmi?"))return;await api(`/api/watches/${id}/stop`,{});go('watches',id)}
 async function saveSettings(){const b={};for(const k of ['managerPhone','bookingPrice','welcomeBonus','fboIntervalSeconds','fboSessionGapMs','invoiceSyncSeconds','paymentText','supportContact'])b[k]=$('#s_'+k).value;b.enabled=$('#s_enabled').checked;b.writesEnabled=$('#s_writesEnabled').checked;
   if(b.writesEnabled&&!confirm("Band qilish yoqilsinmi? Bot foydalanuvchilar nomidan Uzum'da slot band qiladi."))return;await api('/api/settings',b);toast('Saqlandi');go('settings')}
-async function uzLogin(){await api('/api/uzum/login',{username:$('#ul').value,password:$('#up').value});toast('Ulandi');go('settings')}
-async function uzToken(){await api('/api/uzum/token',{accessToken:$('#ut').value,refreshToken:$('#ur').value});toast('Saqlandi');go('settings')}
+function uzDone(r){toast(r.added?`Yangi akkaunt qo'shildi. ${r.movedUsers} ta foydalanuvchiga raqamni almashtirish xabari yuborildi`:'Ulandi');go('settings')}
+async function uzLogin(){uzDone(await api('/api/uzum/login',{username:$('#ul').value,password:$('#up').value}))}
+async function uzToken(){uzDone(await api('/api/uzum/token',{accessToken:$('#ut').value,refreshToken:$('#ur').value}))}
+async function uzPhone(id){await api('/api/uzum/accounts/'+id,{phone:$('#ap_'+id).value});toast('Saqlandi');go('settings')}
+async function uzDrain(id){if(!confirm("Bu akkauntdagi hamma do'konlar boshqa akkauntlarga ko'chirilsinmi? Sotuvchilarga botda xabar boradi."))return;const r=await api('/api/uzum/accounts/'+id+'/drain',{});toast(r.movedUsers+' ta foydalanuvchiga xabar yuborildi');go('settings')}
+async function uzRebalance(){if(!confirm("Do'konlar akkauntlar orasida tenglashtirilsinmi? Ko'chadigan sotuvchilarga botda xabar boradi."))return;const r=await api('/api/uzum/rebalance',{});toast(r.movedUsers+' ta foydalanuvchiga xabar yuborildi');go('settings')}
 async function tgHook(){await api('/api/telegram/webhook',{});toast('Webhook ulandi');go('settings')}
-async function uzOff(){if(!confirm("Uzum ulanishi uzilsinmi? Hamma kuzatuvlar to'xtab qoladi."))return;await api('/api/uzum/disconnect',{});go('settings')}
+async function uzOff(id){if(!confirm("Akkaunt #"+id+" uzilsinmi? Shu akkauntdagi do'konlarning kuzatuvlari ishlamay qoladi — avval «Bo'shatish» qiling."))return;await api('/api/uzum/disconnect',{id});go('settings')}
 go('stats');
 </script>
 </body>

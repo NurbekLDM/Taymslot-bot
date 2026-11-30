@@ -179,18 +179,21 @@ def connect_shop(db, user: D.User, external_id: str) -> D.Shop:
     mine = db.query(D.Shop).filter(D.Shop.user_id == user.id, D.Shop.is_active.is_(True)).count()
     if cap > 0 and mine >= cap:
         raise TW.ServiceError("PLAN_LIMIT", f"Tarifingizda do'konlar limiti: {cap}")
+    from app import accounts as AC
     try:
-        found = next((s for s in U.list_shops(db) if s["id"] == ext), None)
+        hit = AC.find_shop(db, ext)
     except Exception as e:  # noqa: BLE001
         raise TW.api_error(e) from None
-    if found is None:
+    if hit is None:
         raise TW.ServiceError("SHOP_NOT_VISIBLE", "Menejer akkaunti bu do'konni ko'rmayapti")
+    sid, found = hit
     if shop is None:
         shop = D.Shop(external_id=ext)
         db.add(shop)
     shop.user_id, shop.name, shop.is_active, shop.first_sync_done = user.id, found["name"], True, False
+    shop.session_id, shop.move_to = sid, None
     db.flush()
-    TW.audit(db, None, "SHOP_CONNECT", "success", f"user:{user.id}", {"shopId": shop.id, "externalId": ext, "name": shop.name}, user_id=user.id)
+    TW.audit(db, None, "SHOP_CONNECT", "success", f"user:{user.id}", {"shopId": shop.id, "externalId": ext, "name": shop.name, "account": sid}, user_id=user.id)
     TW.emit(db, 0, "ADMIN_SHOP_CONNECTED", {"shop": shop.name, "externalId": ext, "user": user.name or user.username or str(user.tg_id), "tgId": user.tg_id}, f"admshop:{shop.id}:{user.id}")
     db.commit()
     return shop

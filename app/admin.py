@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import func, or_, select
 
+from app import accounts as AC
 from app import auto as AU
 from app import billing as BL
 from app import db as D
@@ -333,47 +334,99 @@ async def settings_set(request: Request, db=Depends(get_db), actor=Depends(auth)
     return {k: v for k, v in out.items() if k in EDITABLE}
 
 
+def _uzum(db, **extra) -> dict:
+    """1-akkaunt holati (eski maydonlar) + hamma akkauntlar ro'yxati."""
+    accs = U.accounts(db, live=True)
+    return {**next(a for a in accs if a["id"] == 1), "accounts": accs, **extra}
+
+
+def _added(db, actor: str, via: str, sid: int, new: bool) -> dict:
+    """Akkaunt ulandi. Yangi bo'lsa — do'konlar teng taqsimlanadi va ko'chadigan sotuvchilarga botda xabar boradi."""
+    moved = AC.rebalance(db) if new else 0
+    TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": via, "account": sid, "new": new, "movedUsers": moved})
+    db.commit()
+    return _uzum(db, added=new, movedUsers=moved, account=sid)
+
+
 @router.get("/api/uzum")
 def uzum_get(db=Depends(get_db), _=Depends(auth)):
-    return U.session_state(db, live=True)
+    return _uzum(db)
 
 
 @router.post("/api/uzum/login")
 async def uzum_login(request: Request, db=Depends(get_db), actor=Depends(auth)):
-    """Menejer akkauntini login/parol bilan ulash. Parol saqlanmaydi va logga yozilmaydi."""
+    """Menejer akkauntini login/parol bilan ulash: bor akkaunt bo'lsa qayta kiradi, bo'lmasa yangi akkaunt qo'shiladi. Parol saqlanmaydi va logga yozilmaydi."""
     b = await request.json()
     try:
-        U.login(db, str(b.get("username") or "").strip(), str(b.get("password") or ""))
+        sid, new = U.login(db, str(b.get("username") or "").strip(), str(b.get("password") or ""))
     except U.UzumError as e:
         db.rollback()
         raise bad(e) from None
-    TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": "login"})
-    db.commit()
-    state = U.session_state(db, live=True)
-    if not str(D.cfg(db).get("managerPhone") or "").strip():          # botda sotuvchiga ko'rsatiladigan menejer kontakti bo'sh qolmasin
-        D.set_cfg(db, {"managerPhone": str(state.get("email") or b.get("username") or "").strip()[:200]})
-    return state
+    return _added(db, actor, "login", sid, new)
 
 
 @router.post("/api/uzum/token")
 async def uzum_token(request: Request, db=Depends(get_db), actor=Depends(auth)):
     b = await request.json()
     try:
-        U.import_token(db, str(b.get("accessToken") or ""), str(b.get("refreshToken") or "") or None)
+        sid, new = U.import_token(db, str(b.get("accessToken") or ""), str(b.get("refreshToken") or "") or None)
     except U.UzumError as e:
         db.rollback()
         raise bad(e) from None
-    TW.audit(db, None, "ADMIN_UZUM_CONNECT", "success", f"admin:{actor}", {"via": "token"})
-    db.commit()
-    return U.session_state(db, live=True)
+    return _added(db, actor, "token", sid, new)
+
+
+def _account(db, sid: int) -> D.UzumSession:
+    row = db.get(D.UzumSession, sid)
+    if row is None:
+        raise HTTPException(404, "Akkaunt topilmadi")
+    return row
 
 
 @router.post("/api/uzum/disconnect")
-def uzum_disconnect(db=Depends(get_db), actor=Depends(auth)):
-    U.disconnect(db)
-    TW.audit(db, None, "ADMIN_UZUM_DISCONNECT", "success", f"admin:{actor}", {})
+async def uzum_disconnect(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    try:
+        b = await request.json()
+    except ValueError:
+        b = {}
+    sid = int((b or {}).get("id") or 1)
+    _account(db, sid)
+    U.disconnect(db, sid)
+    TW.audit(db, None, "ADMIN_UZUM_DISCONNECT", "success", f"admin:{actor}", {"account": sid})
     db.commit()
-    return U.session_state(db)
+    return _uzum(db)
+
+
+@router.post("/api/uzum/accounts/{sid}")
+async def uzum_account_save(sid: int, request: Request, db=Depends(get_db), actor=Depends(auth)):
+    """Sotuvchiga ko'rsatiladigan raqam («shuni Menejer qiling»)."""
+    b = await request.json()
+    row = _account(db, sid)
+    row.phone = str(b.get("phone") or "").strip()[:200] or None
+    TW.audit(db, None, "ADMIN_UZUM_ACCOUNT", "success", f"admin:{actor}", {"account": sid, "phone": row.phone})
+    db.commit()
+    return _uzum(db)
+
+
+@router.post("/api/uzum/accounts/{sid}/drain")
+def uzum_account_drain(sid: int, db=Depends(get_db), actor=Depends(auth)):
+    """Akkauntni bo'shatish: hamma do'konlari boshqa akkauntlarga ko'chiriladi, sotuvchilarga xabar boradi."""
+    _account(db, sid)
+    try:
+        moved = AC.drain(db, sid)
+    except TW.ServiceError as e:
+        raise HTTPException(400, e.message) from None
+    TW.audit(db, None, "ADMIN_UZUM_DRAIN", "success", f"admin:{actor}", {"account": sid, "movedUsers": moved})
+    db.commit()
+    return _uzum(db, movedUsers=moved)
+
+
+@router.post("/api/uzum/rebalance")
+def uzum_rebalance(db=Depends(get_db), actor=Depends(auth)):
+    moved = AC.rebalance(db)
+    TW.audit(db, None, "ADMIN_UZUM_REBALANCE", "success", f"admin:{actor}", {"movedUsers": moved})
+    db.commit()
+    return _uzum(db, movedUsers=moved)
 
 
 # ─── Telegram webhook (Vercel) ──────────────────────────────────────────────────

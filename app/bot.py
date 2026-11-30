@@ -17,11 +17,13 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import select
 
+from app import accounts as AC
 from app import auto as AU
 from app import billing as BL
 from app import botadmin as ADM
 from app import db as D
 from app import tg as TG
+from app import uzum as U
 from app import watcher as TW
 from app.config import settings
 from app.texts import T, err, money, stop_reason, t
@@ -188,6 +190,10 @@ def render(db, ev: D.Event, u: D.User) -> tuple[str, dict | None] | None:
         return t(L, "ev_grant", until=E(str(p.get("until") or "—"))), None
     if ty == "ADMIN_MESSAGE":
         return E(str(p.get("text") or "")), None
+    if ty == "MANAGER_CHANGE":
+        return t(L, "ev_mgr_change", shops=E(", ".join(str(x) for x in p.get("shops") or [])), new=E(str(p.get("new") or "")), old=E(str(p.get("old") or ""))), None
+    if ty == "MANAGER_MOVED":
+        return t(L, "ev_mgr_moved", shop=shop, new=E(str(p.get("new") or "")), old=E(str(p.get("old") or ""))), None
     return None
 
 
@@ -792,7 +798,7 @@ def menu_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
             u.state = {"s": "shop_id"}
             db.commit()
             TG.answer(cq["id"])
-            TG.send(cid, t(L, "addshop", phone=E(D.cfg(db).get("managerPhone") or t(L, "no_phone"))))
+            TG.send(cid, t(L, "addshop", phone=E(U.phone(db, AC.pick(db)) or D.cfg(db).get("managerPhone") or t(L, "no_phone"))))
         elif act == "shop" and shop_of(arg):
             show(*shop_view(db, u, shop_of(arg)))
         elif act == "rule" and shop_of(arg):
