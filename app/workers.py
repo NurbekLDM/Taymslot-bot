@@ -28,12 +28,16 @@ def fast_once(db, c: dict, until: float | None = None) -> None:
     if not c.get("enabled", True) or TW.rate_blocked(db, D.now()):   # 429 dan keyingi pauza: Uzum'ga hech narsa yuborilmaydi
         return
     U.pacer.configure(gap_ms=c.get("fboSessionGapMs"), max_rps=c.get("fboMaxRps"))
+    c = {**c, "_lanes": TW.lanes(db)}                                 # tekshiruv oralig'i yo'laklar soniga moslashadi: Uzum limitidan (≈1 so'rov/s) oshilmaydi
     done: set[int] = set()
-    for wid in TW.due_ids(db, D.now(), LANE_MAX):
+    for due in TW.due_ids(db, D.now(), LANE_MAX):
         if stop.is_set() or (until is not None and time.monotonic() > until):
             break
-        if wid in done:
+        if due in done:
             continue
+        wid = TW.leader(db, due)                                      # guruh nomidan navbat bilan har a'zoning nakladnoyi so'raydi
+        if wid in done:
+            wid = due
         done.add(wid)
         if TW.check_one(db, wid, c) is None:
             continue
@@ -43,6 +47,7 @@ def fast_once(db, c: dict, until: float | None = None) -> None:
                 done.add(sid)
                 if TW.check_one(db, sid, c) is not None:
                     state["checked"] += 1
+    TW.rate_sync(db)
 
 
 def sync_once(db, c: dict, until: float | None = None) -> None:

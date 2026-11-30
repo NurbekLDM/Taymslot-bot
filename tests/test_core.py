@@ -73,12 +73,31 @@ def test_book_mode_books_once_and_confirms_by_reread(env):
 def test_taken_slot_is_set_aside_and_watch_goes_on(env):
     writes(env)
     w = mk(env, "BOOK")
+    gets0 = len(env.fake.gets)
     env.fake.fail["set"] = "taken"
-    assert TW.check(env.db, w) == "taken"
-    assert w.status == "ACTIVE" and env.db.scalars(select(D.Booking)).one().status == "FAILED"
+    assert TW.check(env.db, w) == "taken"                             # shu javobdagi uchala mos slotga ham urinildi, hammasini boshqa olgan
+    assert w.status == "ACTIVE" and [b.status for b in env.db.scalars(select(D.Booking))] == ["FAILED"] * 3
+    assert len(env.fake.gets) == 1 + gets0 and env.db.scalars(select(D.Audit).where(D.Audit.action == "TIMESLOT_BOOK")).first().details["choices"] == 3
     env.fake.fail.clear()
-    assert TW.check(env.db, w) == "booked"                            # keyingi slot band qilinadi (birinchisi 2 daqiqa chetda)
-    assert TW.slot_label("uz", w.booked_from).endswith("09:00")
+    assert TW.check(env.db, w) == "none"                              # rad etilgan slotlar 2 daqiqa chetda; kuzatuv davom etadi
+
+
+def test_next_slot_of_the_same_answer_is_tried_when_the_first_is_taken(env, monkeypatch):
+    writes(env)
+    w = mk(env, "BOOK")
+    real, n = U.time_slot_set, []
+
+    def first_taken(*a, **k):
+        n.append(1)
+        if len(n) == 1:
+            raise U.UzumError("Time slot cannot be reserved", 400, {"errors": [{"code": "bad-request"}]})
+        return real(*a, **k)
+    monkeypatch.setattr(U, "time_slot_set", first_taken)
+    gets = len(env.fake.gets)
+    assert TW.check(env.db, w) == "booked"                            # yangi so'rovsiz, o'sha javobdagi keyingi slot olindi
+    assert len(env.fake.gets) == gets + 1 and TW.slot_label("uz", w.booked_from).endswith("09:00")
+    env.db.refresh(env.user)
+    assert env.user.balance == 1_000_000 - 20000                      # faqat olingan slot uchun haq olindi
 
 
 def test_not_editable_stops(env):
@@ -209,8 +228,8 @@ def test_refused_slot_refunds_money(env):
     assert TW.check(env.db, w) == "taken"
     env.db.refresh(env.user)
     assert env.user.balance == 1_000_000                              # slot olinmadi → pul qaytdi
-    assert len(pays(env, "CHARGE")) == 1 and [x.amount for x in pays(env, "REFUND")] == [20000]
-    assert env.db.scalars(select(D.Booking)).one().price == 0
+    assert len(pays(env, "CHARGE")) == 3 and [x.amount for x in pays(env, "REFUND")] == [20000] * 3   # har urinish: yechildi → qaytdi
+    assert [b.price for b in env.db.scalars(select(D.Booking))] == [0, 0, 0]
 
 
 def test_no_money_means_notify_only_and_unlimited_is_free(env):
@@ -801,3 +820,22 @@ def test_watches_of_one_shop_and_warehouse_share_a_single_slot_request(env):
     finally:
         TW.SLOT_CACHE_SECONDS = 0
         TW._slot_cache.clear()
+
+
+def test_group_request_rotates_between_invoices_and_interval_follows_lanes(env, monkeypatch):
+    a, b = mk(env), mk(env, inv="8006")
+    monkeypatch.setattr(TW, "SLOT_CACHE_SECONDS", 5)
+    assert b.stock_id == a.stock_id and TW.lanes(env.db) == 1
+    seen = []
+    for _ in range(4):
+        TW._slot_cache.clear()
+        wid = TW.leader(env.db, a.id)
+        seen.append(wid)
+        assert TW.check_one(env.db, wid, D.cfg(env.db)) is not None and set(TW.siblings(env.db, wid)) == {a.id, b.id} - {wid}
+    assert seen[0] != seen[1] and seen[:2] == seen[2:]                # so'rov navbat bilan har nakladnoy nomidan ketadi
+    c = {**D.cfg(env.db), "fboIntervalSeconds": 1, "_lanes": 4}
+    TW._slot_cache.clear()
+    now = D.now()
+    TW.check(env.db, a, c, now)
+    assert D.aware(a.next_check_at) - now >= timedelta(seconds=4.3)   # 4 yo'lak x 1,1 s: Uzum limitidan oshilmaydi
+    TW._slot_cache.clear()

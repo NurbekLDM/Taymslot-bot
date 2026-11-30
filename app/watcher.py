@@ -44,6 +44,8 @@ SLOT_CACHE_SECONDS = 0.5                                          # bir xil so'r
 INVOICE_FRESH = timedelta(seconds=150)                            # sinxronlangan nakladnoy shu vaqtgacha «yangi»: yozishdan oldingi qayta o'qish (~0,4 s) tashlab ketiladi
 NEAR_DAYS = 4
 FBO_MIN_SECONDS = 1
+REQ_GAP = 1.1                                                     # bitta menejer sessiyasi ~1 so'rov/s ko'taradi: har «yo'lak» (do'kon+ombor+oyna) shuncha soniyada bitta so'rov oladi
+BOOK_TRIES = 3                                                    # bitta javobdagi mos slotlardan ketma-ket shunchasiga uriniladi (birinchisini boshqa olib ulgursa)
 FBO_SPREAD = 0.2
 MAX_LOG = 30
 MAX_FOUND = 12
@@ -351,22 +353,51 @@ def _slot_key(w: W, shop: D.Shop, now: datetime) -> tuple:
     return (shop.external_id, w.pool_source or "FULLFILMENT", w.stock_id, ms(first) // 3_600_000 if first > now + SLOT_LEAD else "now")
 
 
+_polled: dict[int, float] = {}                                    # watch → oxirgi marta O'Z nakladnoyi bilan Uzum'dan so'ragan payt
+_timing: dict[int, dict] = {}                                     # watch → oxirgi so'rovlar davomiyligi (ms), faqat tashxis uchun
+
+
+def _group(db, wid: int, now: datetime) -> tuple[tuple | None, list[int]]:
+    """(kalit, a'zolar): shu kuzatuv bilan bitta so'rovni bo'lishadigan faol kuzatuvlar (o'zi ham ichida)."""
+    w = db.get(W, wid)
+    if w is None or w.status != "ACTIVE" or seeking(w) or not w.stock_id or SLOT_CACHE_SECONDS <= 0:
+        return None, []
+    shop = db.get(D.Shop, w.shop_id)
+    if shop is None:
+        return None, []
+    key = _slot_key(w, shop, now)
+    rows = db.scalars(select(W).where(W.status == "ACTIVE", W.shop_id == w.shop_id, W.stock_id == w.stock_id).order_by(W.next_check_at, W.id))
+    return key, [x.id for x in rows if not seeking(x) and _slot_key(x, shop, now) == key]
+
+
+def leader(db, wid: int, now: datetime | None = None) -> int:
+    """Guruh nomidan Uzum'dan so'raydigan kuzatuv: o'z nakladnoyi bilan eng uzoq so'ramagani. Uzum javobi nakladnoyga bog'liq bo'lishi mumkin,
+    shuning uchun so'rov navbat bilan har a'zoning nakladnoyi nomidan ketadi — hech kimning sloti doim «birovning ko'zi bilan» qidirilmaydi."""
+    _, ids = _group(db, wid, now or _now())
+    return min(ids, key=lambda i: (_polled.get(i, 0.0), i)) if len(ids) > 1 else wid
+
+
 def siblings(db, wid: int, now: datetime | None = None) -> list[int]:
     """Hozirgina tekshirilgan kuzatuvning «sheriklari»: o'sha do'kon + ombor + oyna boshiga qaragan boshqa faol kuzatuvlar.
     Ular shu zahoti, Uzum'ga qo'shimcha so'rovsiz (keshdagi javobdan) tekshiriladi — so'rovlar byudjeti kuzatuvlar soniga emas, do'kon+omborlar soniga bo'linadi."""
-    now = now or _now()
-    w = db.get(W, wid)
-    if w is None or w.status != "ACTIVE" or seeking(w) or not w.stock_id or SLOT_CACHE_SECONDS <= 0:
-        return []
-    shop = db.get(D.Shop, w.shop_id)
-    if shop is None:
-        return []
-    key = _slot_key(w, shop, now)
-    hit = _slot_cache.get(key)
+    key, ids = _group(db, wid, now or _now())
+    hit = _slot_cache.get(key) if key is not None else None
     if hit is None or _clock.monotonic() - hit[0] >= SLOT_CACHE_SECONDS:
         return []
-    rows = db.scalars(select(W).where(W.status == "ACTIVE", W.shop_id == w.shop_id, W.stock_id == w.stock_id, W.id != w.id).order_by(W.next_check_at, W.id))
-    return [x.id for x in rows if not seeking(x) and _slot_key(x, shop, now) == key]
+    return [i for i in ids if i != wid]
+
+
+def lanes(db, now: datetime | None = None) -> int:
+    """Nechta alohida so'rov «yo'lagi» bor: bitta so'rovni bo'lishadigan kuzatuvlar bitta yo'lak, ertaroq qidirayotgani — alohida."""
+    now = now or _now()
+    keys: set = set()
+    shops: dict = {}
+    for w in db.scalars(select(W).where((W.status == "ACTIVE") | ((W.status == "BOOKED") & W.seek_earlier.is_(True)))):
+        if w.shop_id not in shops:
+            shops[w.shop_id] = db.get(D.Shop, w.shop_id)
+        shop = shops[w.shop_id]
+        keys.add(("w", w.id) if shop is None or seeking(w) or not w.stock_id else _slot_key(w, shop, now))
+    return max(1, len(keys))
 
 
 def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
@@ -377,8 +408,15 @@ def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
     hit = _slot_cache.get(key) if w.stock_id and SLOT_CACHE_SECONDS > 0 else None
     if hit is not None and _clock.monotonic() - hit[0] < SLOT_CACHE_SECONDS:
         return [dict(s) for s in hit[1]]
+    t0 = _clock.monotonic()
     rows = U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
                             lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)))
+    if w.id is not None:
+        if len(_polled) > 5000:
+            _polled.clear()
+            _timing.clear()
+        _polled[w.id] = _clock.monotonic()
+        _timing[w.id] = {"pollMs": int((_clock.monotonic() - t0) * 1000)}
     slots = [s for s in (_slot(r) for r in rows) if s["from"] and s["to"]]
     if w.stock_id and SLOT_CACHE_SECONDS > 0:
         if len(_slot_cache) > 500:
@@ -546,6 +584,20 @@ def rate_save(db, until: datetime | None = None) -> None:
     row.value = {"f": round(_slow["f"], 3), "until": iso(until) if until else (row.value or {}).get("until")}
 
 
+def rate_sync(db) -> None:
+    """Sekinlashuv xotirada asta kamayadi — bazadagi (holat ekranidagi) qiymat ham ortidan yangilanadi."""
+    row = db.get(D.Setting, "rate")
+    if row is None:
+        return
+    try:
+        saved = float((row.value or {}).get("f") or 1.0)
+    except (TypeError, ValueError):
+        saved = 1.0
+    if abs(saved - _slow["f"]) >= 0.05 or (saved != 1.0 and _slow["f"] == 1.0):
+        rate_save(db)
+        db.commit()
+
+
 def rate_hit(db, now: datetime) -> None:
     f = _speed(True)
     rate_save(db, now + timedelta(seconds=min(MAX_RATE_BACKOFF.total_seconds(), RATE_COOLDOWN * f)))
@@ -689,9 +741,11 @@ def _book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: di
         log.info("kuzatuv %s: band qilish allaqachon jarayonda / bajarilgan — hech narsa yuborilmadi", w.id)
         return "duplicate"
     _slot_cache.clear()                                               # yozuvdan keyin eski slotlar ro'yxati yaroqsiz
+    t0 = _clock.monotonic()
     try:
         U.time_slot_set(db, shop.external_id, w.invoice_external_id, stock_id, w.pool_source, ms(slot["from"]))
     except Exception as e:  # noqa: BLE001
+        _timing.setdefault(w.id, {})["setMs"] = int((_clock.monotonic() - t0) * 1000)
         return _book_failed(db, w, b, shop, slot, e, c, now)
     try:                                                              # 200 ga ishonilmaydi — nakladnoy qayta o'qiladi
         row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
@@ -719,7 +773,7 @@ def _book_failed(db, w: W, b: B, shop: D.Shop, slot: dict, e: Exception, c: dict
 
     def aud():
         audit(db, w, "TIMESLOT_BOOK", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "trigger": b.trigger, "kind": kind,
-                                                                           "afterMs": int((_now() - now).total_seconds() * 1000)}, msg)
+                                                                           "afterMs": int((_now() - now).total_seconds() * 1000), **_timing.get(w.id, {})}, msg)
     if kind == "error":                                               # aniq javob yo'q: faqat qayta o'qish aytadi
         try:
             row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
@@ -918,7 +972,7 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
         db.commit()
         return out
     w.failures, w.forbidden_count, w.last_error = 0, 0, None
-    w.next_check_at = now + _interval(w, c) * _speed(False)
+    w.next_check_at = now + max(_interval(w, c), timedelta(seconds=REQ_GAP * int(c.get("_lanes") or 1))) * _speed(False)
     if seek:
         return _earlier(db, w, shop, slots, c, now)
     ref = _refused.get(w.id)
@@ -951,8 +1005,13 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
     allowed = BL.booking_allowed(db, user, lim)
     if w.mode == "BOOK" and writes and w.consent_at and allowed:
         _log(w, "found", f"Mos slot: {slot_label('uz', first['from'], first['to'])} — band qilinmoqda", now)
-        db.commit()
-        return book(db, w, shop, first, trigger="AUTO", actor=w.consent_by or "watcher", c=c, now=now)
+        _timing.setdefault(w.id, {})["choices"] = len(good)
+        out = "taken"
+        for s1 in good[:BOOK_TRIES]:                                  # birinchisini boshqa olib ulgursa — shu javobdagi keyingi mos slot, yangi so'rov kutilmaydi
+            out = book(db, w, shop, s1, trigger="AUTO", actor=w.consent_by or "watcher", c=c, now=now)
+            if out != "taken" or w.status != "ACTIVE":
+                break
+        return out
     key = f"{ms(first['from'])}"
     if w.notified_key != key:                                         # bitta eng erta slot uchun bir marta
         w.notified_key = key
