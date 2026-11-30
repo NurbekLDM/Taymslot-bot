@@ -34,7 +34,7 @@ W, B = D.Watch, D.Booking
 OPEN = ("ACTIVE", "BOOKING")
 HELD = ("PENDING", "BOOKED", "UNCONFIRMED")
 MAX_RANGE_DAYS = 60
-FORBIDDEN_STOP = 3
+FORBIDDEN_STOP = 5                                                # ketma-ket shuncha 403 (orasida 1, 2, 4, 8 daqiqa kutib — jami ~15 daqiqa) bo'lsa to'xtaydi: Uzum yuklama paytida vaqtinchalik 403 beradi
 MAX_BACKOFF = timedelta(minutes=30)
 MAX_RATE_BACKOFF = timedelta(minutes=2)
 RATE_WARN = 3
@@ -577,6 +577,7 @@ def _forbidden(db, w: W, shop: D.Shop, c: dict, now: datetime, msg: str) -> str:
         _stop(db, w, shop, "FBO_FORBIDDEN", now)
         return "stopped"
     _backoff(w, c, now, msg)
+    w.next_check_at = max(w.next_check_at, now + timedelta(minutes=2 ** (w.forbidden_count - 1)))   # vaqtinchalik 403: shoshmasdan qayta urinish
     return "error"
 
 

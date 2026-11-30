@@ -89,10 +89,11 @@ def test_not_editable_stops(env):
     assert len(events(env, "TIMESLOT_STOPPED")) == 1
 
 
-def test_three_403_in_a_row_stop(env):
+def test_repeated_403_stops_only_after_patient_retries(env):
     w = mk(env)
     env.fake.fail["get"] = "403"
-    assert [TW.check(env.db, w) for _ in range(3)] == ["error", "error", "stopped"]
+    assert TW.check(env.db, w) == "error" and D.aware(w.next_check_at) >= D.now() + timedelta(seconds=55)   # vaqtinchalik 403: daqiqadan keyin qayta
+    assert [TW.check(env.db, w) for _ in range(4)] == ["error", "error", "error", "stopped"]
     assert w.stop_code == "FBO_FORBIDDEN"
 
 
