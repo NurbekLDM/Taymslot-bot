@@ -395,9 +395,32 @@ def refresh_due(db) -> bool:
     return done
 
 
+_revived: dict[int, datetime] = {}
+
+
+def revive(db, sid: int = 1) -> bool:
+    """Sessiya o'ldi (masalan shu akkauntga boshqa joydan kirildi): refresh_token bilan darhol yangi token olishga urinish. Akkauntga 10 daqiqada bir marta."""
+    row, now = _row(db, sid), D.now()
+    rt = _dec(row.refresh_token) if row is not None else None
+    last = _revived.get(sid)
+    if not rt or (sid == 1 and settings.uzum_seller_token) or (last and now - last < timedelta(minutes=10)):
+        return False
+    _revived[sid] = now
+    try:
+        _store(db, _token_request({"grant_type": "refresh_token", "refresh_token": rt}), rt, sid=sid)
+    except UzumError as e:
+        log.warning("o'lgan uzum sessiyasini tiklab bo'lmadi (akkaunt %s): %s", sid, e.message)
+        return False
+    log.warning("uzum sessiyasi o'lgan edi — refresh_token bilan tiklandi (akkaunt %s)", sid)
+    return True
+
+
 def mark_dead(db, msg: str, sid: int = 1) -> None:
     row = _row(db, sid)
+    if row is not None and row.status != "EXPIRED" and revive(db, sid):
+        return
     if row is not None and row.status != "EXPIRED":
+        log.warning("uzum sessiyasi o'ldi (akkaunt %s): %s", sid, msg)
         row.status, row.error, row.updated_at = "EXPIRED", msg[:300], D.now()
         db.commit()
 

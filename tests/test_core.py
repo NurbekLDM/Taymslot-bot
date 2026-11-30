@@ -940,3 +940,13 @@ def test_admin_adds_and_drains_manager_accounts(env):
     env.db.expire_all()
     assert r["movedUsers"] == 1 and env.shop.move_to == 2 and len(events(env, "MANAGER_CHANGE")) == 2
     assert c.post("/api/uzum/disconnect", json={"id": 2}, headers=h).json()["accounts"][1]["status"] == "NONE"
+
+
+def test_dead_session_is_revived_with_the_refresh_token_once(env):
+    U.login(env.db, "901112233", "pw")
+    old = U.token(env.db, 2)
+    U._revived.clear()
+    U.mark_dead(env.db, "Uzum 400", 2)                                     # boshqa joydan kirilgan: token o'ldi, refresh_token bilan yangisi olindi
+    assert U.usable(env.db) == [1, 2] and U.token(env.db, 2) != old
+    U.mark_dead(env.db, "Uzum 400", 2)                                     # 10 daqiqa ichida yana o'lsa — qayta urinilmaydi, admin ko'radi
+    assert U.usable(env.db) == [1] and U._row(env.db, 2).status == "EXPIRED"
