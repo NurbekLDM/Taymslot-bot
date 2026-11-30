@@ -40,7 +40,8 @@ MAX_RATE_BACKOFF = timedelta(minutes=2)
 RATE_WARN = 3
 RATE_SLOWER, RATE_MAX_SLOW, RATE_EASE = 1.5, 12.0, 0.98
 RATE_COOLDOWN = 15                                                # 429 dan keyin hamma tekshiruvlar shuncha soniya × sekinlashuv to'xtaydi (≤ 2 daqiqa)
-SLOT_CACHE_SECONDS = 4.0                                          # bitta do'kon + ombor uchun slotlar javobi shu vaqt ichida qayta ishlatiladi
+SLOT_CACHE_SECONDS = 1.0                                          # bir xil so'rovli kuzatuvlar bitta javobni bo'lishadi; eng qisqa tekshiruv oralig'idan (3 s) ANCHA kichik bo'lsin — eskirgan slotga yozilmaydi
+INVOICE_FRESH = timedelta(seconds=150)                            # sinxronlangan nakladnoy shu vaqtgacha «yangi»: yozishdan oldingi qayta o'qish (~0,4 s) tashlab ketiladi
 NEAR_DAYS = 4
 FBO_MIN_SECONDS = 3
 FBO_SPREAD = 0.2
@@ -601,6 +602,18 @@ def _release(b: B, code: str | None, err: str | None, now: datetime) -> None:
 
 # ─── band qilish ────────────────────────────────────────────────────────────────
 
+def _fresh_stock(db, w: W, now: datetime) -> str | None:
+    """Tez yo'l: nakladnoy yaqinda sinxronlangan va band qilishga tayyor bo'lsa — ombor ID, aks holda None (qayta o'qiladi).
+    Yozuvdan KEYINGI tasdiqlovchi o'qish har doim qoladi."""
+    if moving(w) or not w.stock_id:
+        return None
+    inv = db.scalar(select(D.Invoice).where(D.Invoice.shop_id == w.shop_id, D.Invoice.external_id == str(w.invoice_external_id)))
+    if inv is None or inv.updated_at is None or now - aware(inv.updated_at) > INVOICE_FRESH or aware(inv.updated_at) > now + INVOICE_FRESH:
+        return None
+    ok = inv.status == "CREATED" and inv.reserved_from is None and (inv.updates_left or 0) > 0
+    return str(inv.stock_id or w.stock_id) if ok else None
+
+
 def book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: dict, now: datetime | None = None) -> str:
     """JUST o'qilgan slot uchun bitta urinish. -> booked | stopped | duplicate | retry | taken | unconfirmed. Chaqiruvchi ruxsatlarni tekshirgan. Commit qiladi.
     Slot ko'ringan paytdan yozuvgacha har millisekund muhim: shu yo'ldagi Uzum so'rovlari navbatsiz va oraliq kutmasdan ketadi."""
@@ -615,20 +628,22 @@ def _book(db, w: W, shop: D.Shop, slot: dict, *, trigger: str, actor: str, c: di
         _stop(db, w, shop, "ALREADY_RESERVED", now)
         db.commit()
         return "stopped"
-    try:                                                              # qayta o'qish: CREATED, o'zgartirish qolgan, bron yo'q
-        row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
-    except Exception as e:  # noqa: BLE001
-        kind, msg = classify(e)
-        out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "retry")
-        db.commit()
-        return "stopped" if out == "stopped" else "retry"
-    problem = _problem(w, row)
-    if problem:
-        _stop(db, w, shop, problem, now)
-        db.commit()
-        return "stopped"
-    stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
-    stock_id = str(stock["id"]) if stock.get("id") is not None else w.stock_id
+    stock, stock_id = {}, _fresh_stock(db, w, now)
+    if stock_id is None:                                              # kesh eski yoki surish: qayta o'qish — CREATED, o'zgartirish qolgan, bron yo'q
+        try:
+            row = fbo_invoice(db, shop.external_id, w.invoice_external_id)
+        except Exception as e:  # noqa: BLE001
+            kind, msg = classify(e)
+            out = _forbidden(db, w, shop, c, now, msg) if kind == "forbidden" else (_backoff(w, c, now, msg, kind) or "retry")
+            db.commit()
+            return "stopped" if out == "stopped" else "retry"
+        problem = _problem(w, row)
+        if problem:
+            _stop(db, w, shop, problem, now)
+            db.commit()
+            return "stopped"
+        stock = row.get("stock") if isinstance(row.get("stock"), dict) else {}
+        stock_id = str(stock["id"]) if stock.get("id") is not None else w.stock_id
     if not stock_id:
         _stop(db, w, shop, "INVOICE_NOT_FOUND", now, "stockId")
         db.commit()
@@ -679,7 +694,8 @@ def _book_failed(db, w: W, b: B, shop: D.Shop, slot: dict, e: Exception, c: dict
     kind, msg = classify(e)
 
     def aud():
-        audit(db, w, "TIMESLOT_BOOK", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "trigger": b.trigger, "kind": kind}, msg)
+        audit(db, w, "TIMESLOT_BOOK", "failed", b.actor or "watcher", {"slotFrom": iso(b.slot_from), "trigger": b.trigger, "kind": kind,
+                                                                           "afterMs": int((_now() - now).total_seconds() * 1000)}, msg)
     if kind == "error":                                               # aniq javob yo'q: faqat qayta o'qish aytadi
         try:
             row = fbo_invoice(db, shop.external_id, w.invoice_external_id)

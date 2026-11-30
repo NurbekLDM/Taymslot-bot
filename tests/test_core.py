@@ -761,3 +761,24 @@ def test_booking_requests_skip_the_pacer_gap():
     with p.slot("k"):
         pass
     assert _t.monotonic() - t0 > 0.3                                       # oddiy so'rov yana oraliqni saqlaydi
+
+
+def test_fresh_synced_invoice_skips_the_read_before_writing(env):
+    D.set_cfg(env.db, {"writesEnabled": True})
+    env.db.commit()
+    AU.sync_shop(env.db, env.shop, notify=False)                           # nakladnoy hozirgina sinxronlangan
+    env.db.commit()
+    w = mk(env, mode="BOOK")
+    calls, orig = [], TW.fbo_invoice
+    TW.fbo_invoice = lambda *a, **k: calls.append(1) or orig(*a, **k)
+    try:
+        assert TW.check(env.db, w) == "booked"
+        assert len(calls) == 1 and len(env.fake.sets) == 1                 # faqat yozuvdan keyingi tasdiqlovchi o'qish
+        inv = env.db.scalar(select(D.Invoice).where(D.Invoice.external_id == "8006"))
+        inv.updated_at = D.now() - timedelta(minutes=10)                   # eskirgan kesh: avvalgidek oldin qayta o'qiladi
+        env.db.commit()
+        w2 = mk(env, mode="BOOK", inv="8006")
+        calls.clear()
+        assert TW.check(env.db, w2) == "booked" and len(calls) == 2
+    finally:
+        TW.fbo_invoice = orig
