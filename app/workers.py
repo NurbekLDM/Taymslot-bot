@@ -28,11 +28,21 @@ def fast_once(db, c: dict, until: float | None = None) -> None:
     if not c.get("enabled", True) or TW.rate_blocked(db, D.now()):   # 429 dan keyingi pauza: Uzum'ga hech narsa yuborilmaydi
         return
     U.pacer.configure(gap_ms=c.get("fboSessionGapMs"), max_rps=c.get("fboMaxRps"))
+    done: set[int] = set()
     for wid in TW.due_ids(db, D.now(), LANE_MAX):
         if stop.is_set() or (until is not None and time.monotonic() > until):
             break
-        if TW.check_one(db, wid, c) is not None:
-            state["checked"] += 1
+        if wid in done:
+            continue
+        done.add(wid)
+        if TW.check_one(db, wid, c) is None:
+            continue
+        state["checked"] += 1
+        for sid in TW.siblings(db, wid):                              # sheriklar shu javobdan, qo'shimcha so'rovsiz
+            if sid not in done:
+                done.add(sid)
+                if TW.check_one(db, sid, c) is not None:
+                    state["checked"] += 1
 
 
 def sync_once(db, c: dict, until: float | None = None) -> None:

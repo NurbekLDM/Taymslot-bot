@@ -346,11 +346,34 @@ def api_error(e: Exception) -> ServiceError:
 _slot_cache: dict[tuple, tuple[float, list[dict]]] = {}
 
 
+def _slot_key(w: W, shop: D.Shop, now: datetime) -> tuple:
+    first = window(w)[0]
+    return (shop.external_id, w.pool_source or "FULLFILMENT", w.stock_id, ms(first) // 3_600_000 if first > now + SLOT_LEAD else "now")
+
+
+def siblings(db, wid: int, now: datetime | None = None) -> list[int]:
+    """Hozirgina tekshirilgan kuzatuvning «sheriklari»: o'sha do'kon + ombor + oyna boshiga qaragan boshqa faol kuzatuvlar.
+    Ular shu zahoti, Uzum'ga qo'shimcha so'rovsiz (keshdagi javobdan) tekshiriladi — so'rovlar byudjeti kuzatuvlar soniga emas, do'kon+omborlar soniga bo'linadi."""
+    now = now or _now()
+    w = db.get(W, wid)
+    if w is None or w.status != "ACTIVE" or seeking(w) or not w.stock_id or SLOT_CACHE_SECONDS <= 0:
+        return []
+    shop = db.get(D.Shop, w.shop_id)
+    if shop is None:
+        return []
+    key = _slot_key(w, shop, now)
+    hit = _slot_cache.get(key)
+    if hit is None or _clock.monotonic() - hit[0] >= SLOT_CACHE_SECONDS:
+        return []
+    rows = db.scalars(select(W).where(W.status == "ACTIVE", W.shop_id == w.shop_id, W.stock_id == w.stock_id, W.id != w.id).order_by(W.next_check_at, W.id))
+    return [x.id for x in rows if not seeking(x) and _slot_key(x, shop, now) == key]
+
+
 def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
     """BITTA so'rov: shu nakladnoy uchun bo'sh slotlar. timeFrom = so'rov jo'natilgan paytdagi hozir + 1 soat (yoki oyna boshi)."""
     first = window(w)[0]
     # Bir do'kon + ombor + oyna boshi uchun javob bir xil: bir necha kuzatuv bitta so'rovni bo'lishadi (Uzum limiti tejaladi).
-    key = (shop.external_id, w.pool_source or "FULLFILMENT", w.stock_id, ms(first) // 3_600_000 if first > now + SLOT_LEAD else "now")
+    key = _slot_key(w, shop, now)
     hit = _slot_cache.get(key) if w.stock_id and SLOT_CACHE_SECONDS > 0 else None
     if hit is not None and _clock.monotonic() - hit[0] < SLOT_CACHE_SECONDS:
         return [dict(s) for s in hit[1]]

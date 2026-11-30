@@ -782,3 +782,21 @@ def test_fresh_synced_invoice_skips_the_read_before_writing(env):
         assert TW.check(env.db, w2) == "booked" and len(calls) == 2
     finally:
         TW.fbo_invoice = orig
+
+
+def test_watches_of_one_shop_and_warehouse_share_a_single_slot_request(env):
+    from app import workers as WK
+    a, b = mk(env), mk(env, inv="8006")
+    b.next_check_at = D.now() + timedelta(hours=1)                         # sherikning navbati hali kelmagan
+    env.db.commit()
+    TW.SLOT_CACHE_SECONDS = 5
+    try:
+        n = len(env.fake.gets)
+        WK.fast_once(env.db, D.cfg(env.db))
+        env.db.refresh(a), env.db.refresh(b)
+        assert len(env.fake.gets) == n + 1                                 # Uzum'ga bitta so'rov ketdi
+        assert a.checks == 1 and b.checks == 1 and b.found_slots           # ikkalasi ham shu javobdan tekshirildi
+        assert D.aware(b.next_check_at) < D.now() + timedelta(minutes=1)   # sherik endi birga yuradi
+    finally:
+        TW.SLOT_CACHE_SECONDS = 0
+        TW._slot_cache.clear()
