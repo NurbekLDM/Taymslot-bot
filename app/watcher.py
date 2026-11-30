@@ -1156,9 +1156,8 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
         raise api_error(e) from None
     problem, old = invoice_problem(row), None
     if problem == "ALREADY_RESERVED" and not auto and inv_status(row) == "CREATED" and (updates(row) or 0) > 0 and reserved_start(row) is not None:
-        # Slot allaqachon belgilangan, lekin o'zgartirish qolgan → surish kuzatuvi. Bot bitta nakladnoyga faqat bir marta yozadi.
-        if db.scalar(select(B.id).where(B.shop_id == shop.id, B.target == f"FBO:{ext}", B.status.in_(HELD)).limit(1)) is not None:
-            raise ServiceError("MOVED_ONCE", "Bu nakladnoy bot orqali bir marta band qilingan — ikkinchi marta surilmaydi")
+        # Slot allaqachon belgilangan (qo'lda yoki bot orqali), lekin Uzum'da o'zgartirish qolgan → surish kuzatuvi.
+        # Necha marta surish mumkinligini Uzum hisoblaydi (remainingAmountOfUpdates); har surish — o'sha eski slot uchun bitta urinish.
         problem, old = None, (reserved_start(row), parse_ts((reserved(row) or {}).get("timeTo")))
     if problem:
         raise ServiceError(problem, STOP[problem].split(" Kuzatuv")[0])

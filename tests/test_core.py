@@ -65,9 +65,7 @@ def test_book_mode_books_once_and_confirms_by_reread(env):
     assert b.status == "BOOKED" and b.confirmed and b.trigger == "AUTO"
     assert w.seek_earlier and w.updates_left == 1                     # o'zgartirish qolgan → ertaroq slot qidiriladi
     assert len(events(env, "TIMESLOT_BOOKED")) == 1
-    with pytest.raises(TW.ServiceError) as x:                         # bron qilingan nakladnoy qayta band qilinmaydi
-        mk(env, "BOOK")
-    assert x.value.code == "MOVED_ONCE"
+    assert TW.moving(mk(env, "BOOK"))                                 # o'zgartirish qolgan: bot band qilgan nakladnoyni yana surish mumkin
 
 
 def test_taken_slot_is_set_aside_and_watch_goes_on(env):
@@ -475,10 +473,13 @@ def test_reserved_invoice_is_moved_once_into_window(env):
     assert w.status == "BOOKED" and not w.seek_earlier and TW.slot_label("uz", w.booked_from).endswith("08:00")
     ev = events(env, "TIMESLOT_BOOKED")[0]
     assert ev.payload["movedFrom"] and env.db.scalars(select(D.Booking)).one().price == 20000
-    row["remainingAmountOfUpdates"] = 1                                # Uzum yana imkon bersa ham bot ikkinchi marta surmaydi
-    with pytest.raises(TW.ServiceError) as x:
+    with pytest.raises(TW.ServiceError) as x:                          # o'zgartirish qolmagan: boshqa surilmaydi
         mk(env, "BOOK")
-    assert x.value.code == "MOVED_ONCE"
+    assert x.value.code == "ALREADY_RESERVED"
+    row["remainingAmountOfUpdates"] = 1                                # Uzum yana imkon bersa — bot yana suradi
+    w2 = mk(env, "BOOK")
+    assert TW.moving(w2) and TW.check(env.db, w2) == "booked" and len(env.fake.sets) == 2
+    assert [b.status for b in env.db.scalars(select(D.Booking))] == ["BOOKED", "BOOKED"]
 
 
 def test_moving_watch_stops_if_slot_changed_in_cabinet(env):
@@ -492,13 +493,19 @@ def test_moving_watch_stops_if_slot_changed_in_cabinet(env):
     assert env.user.balance == 1_000_000                               # hech narsa yechilmagan
 
 
-def test_booked_invoice_is_not_touched_again(env):
+def test_invoice_booked_by_the_bot_can_be_moved_while_uzum_allows(env):
     writes(env)
     w = mk(env, "BOOK")
     assert TW.check(env.db, w) == "booked" and not w.seek_earlier       # standart: ertaroq slot qidirilmaydi — bitta yozuv
+    first = w.booked_from
+    w2 = mk(env, "BOOK")                                                # sanasiz nakladnoy band qilindi → Uzum'da hali o'zgartirish bor
+    assert TW.moving(w2) and TW.check(env.db, w2) == "booked" and len(env.fake.sets) == 2
+    assert w2.booked_from != first and env.fake.invoices[110414][8002]["remainingAmountOfUpdates"] == 0
+    env.db.refresh(env.user)
+    assert env.user.balance == 1_000_000 - 40000                        # har muvaffaqiyatli surish alohida to'lanadi
     with pytest.raises(TW.ServiceError) as x:
         mk(env, "BOOK")
-    assert x.value.code == "MOVED_ONCE" and len(env.fake.sets) == 1
+    assert x.value.code == "ALREADY_RESERVED"
 
 
 def test_picker_lists_reserved_invoices_too(env):
