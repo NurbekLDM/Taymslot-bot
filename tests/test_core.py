@@ -935,7 +935,7 @@ def test_admin_adds_and_drains_manager_accounts(env):
     assert r["added"] is True and r["movedUsers"] == 1 and [a["id"] for a in r["accounts"]] == [1, 2] and r["accounts"][1]["moving"] == 1
     r = c.post("/api/uzum/login", json={"username": "901112233", "password": "pw"}, headers=h).json()
     assert r["added"] is False and r["movedUsers"] == 0
-    assert c.post("/api/uzum/accounts/2", json={"phone": "+998 90 111 22 33"}, headers=h).json()["accounts"][1]["phone"] == "+998 90 111 22 33"
+    assert c.post("/api/uzum/accounts/2", json={"phone": "+998 90 111 22 33"}, headers=h).json()["accounts"][1]["phone"] == "901112233"   # bir xil ko'rinish: 9 xonali
     r = c.post("/api/uzum/accounts/1/drain", json={}, headers=h).json()                             # 1-raqamdan butunlay voz kechish
     env.db.expire_all()
     assert r["movedUsers"] == 1 and env.shop.move_to == 2 and len(events(env, "MANAGER_CHANGE")) == 2
