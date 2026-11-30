@@ -345,7 +345,13 @@ def _store(db, d: dict, old_refresh: str | None = None, sid: int = 1, ident: str
 
 def login(db, username: str, password: str, sid: int | None = None) -> tuple[int, bool]:
     """Akkauntni login/parol bilan ulash. Parol saqlanmaydi. sid berilmasa: shu akkaunt bor bo'lsa — qayta kirish, bo'lmasa YANGI akkaunt. -> (id, yangi)."""
-    d = _token_request({"grant_type": "password", "username": username, "password": password})
+    username = username.strip()
+    bare = username.replace(" ", "").replace("-", "").removeprefix("+")
+    if bare.isdigit() and len(bare) in (9, 12):                           # Uzum raqamni 998 bilan kutadi: «940862255» → «Invalid seller»
+        bare = bare if len(bare) == 12 else "998" + bare
+    else:
+        bare = username
+    d = _token_request({"grant_type": "password", "username": bare, "password": password})
     new, ident = False, None
     if sid is None:
         sid, new, ident = _place(db, d["access_token"], username)
