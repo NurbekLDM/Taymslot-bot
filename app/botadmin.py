@@ -49,7 +49,15 @@ def home(db) -> tuple[str, dict]:
     return ("🛠 <b>Admin menyusi</b>\n\n"
             f"Xizmat: {_on(c.get('enabled', True))}\nBand qilish: {_on(c.get('writesEnabled'))}\n1 ta surish: <b>{money(BL.price(db))} so'm</b>",
             TG.kb([[("⚙️ Sozlamalar", "a:set"), ("📊 Statistika", "a:stats")], [("👥 Foydalanuvchini topish", "a:find"), ("🆕 Oxirgilar", "a:last")],
-                   [("🔑 Uzum akkaunt", "a:uz"), ("🔎 Diagnostika", "a:diag")]]))
+                   [("🔑 Uzum akkaunt", "a:uz"), ("🔎 Diagnostika", "a:diag")], [("📣 Hammaga xabar", "a:bc")]]))
+
+
+def bc_preview(db, text: str, who: str) -> tuple[str, dict]:
+    n = len(TW.audience(db, who))
+    pick = [[(("● " if k == who else "") + name, f"a:bcw:{k}")] for k, name in TW.AUDIENCES.items()]
+    return (f"📣 <b>Umumiy xabar</b>\n\nOluvchilar: <b>{E(TW.AUDIENCES[who])}</b> — {n} ta\n\nFoydalanuvchi shunday ko'radi:\n———\n{E(text)}\n———\n\n"
+            "Matnni almashtirish uchun yangisini yuboring.",
+            TG.kb(pick + [[(f"✅ Yuborish ({n} ta)", "a:bcy"), ("✖️ Bekor qilish", "a:bcn")]]))
 
 
 UZ_STATUS = {"VALID": "✅ ulangan", "EXPIRED": "❌ sessiya tugagan — qayta kirish kerak", "NONE": "❌ ulanmagan"}
@@ -281,6 +289,25 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
     elif act == "ul":
         ask({"s": "adm_ul"}, "🔑 <b>Uzum'ga kirish</b>\n\nMenejer akkauntining <b>loginini</b> yuboring (telefon raqami yoki email).\n\n"
                              "Yangi akkaunt bo'lsa — qo'shiladi, bor akkaunt bo'lsa — sessiyasi yangilanadi.")
+    elif act == "bc":
+        ask({"s": "adm_bc"}, "📣 <b>Hammaga xabar</b>\n\nXabar matnini yuboring. Yuborishdan oldin ko'rib, tasdiqlaysiz.")
+    elif act in ("bcw", "bcy", "bcn"):
+        st = u.state or {}
+        if st.get("s") != "adm_bc2" or not st.get("t"):
+            return TG.answer(cq["id"], "Eskirgan tugma", True)
+        if act == "bcn":
+            u.state = None
+            db.commit()
+            return show("Bekor qilindi.", TG.kb([[("⬅️ Admin menyusi", "a:home")]]))
+        if act == "bcw" and arg in TW.AUDIENCES:
+            u.state = {**st, "w": arg}
+            db.commit()
+            return show(*bc_preview(db, st["t"], arg))
+        if act == "bcy":
+            u.state = None
+            n = TW.broadcast(db, st["t"], st.get("w") or "all", _actor(u))
+            return show(f"✅ Xabar {n} ta foydalanuvchiga navbatga qo'yildi. Bir necha soniya ichida yetib boradi.", TG.kb([[("⬅️ Admin menyusi", "a:home")]]))
+        TG.answer(cq["id"], "Eskirgan tugma", True)
     elif act == "diag":
         show(*diag_home(db))
     elif act == "dw":
@@ -380,6 +407,16 @@ def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None) -> bool:
         db.commit()
         TG.send(cid, f"✅ Saqlandi: {E(name)}")
         TG.send(cid, *settings_view(db))
+        return True
+    if s in ("adm_bc", "adm_bc2"):
+        body = text.strip()[:3500]
+        if not body:
+            db.commit()
+            TG.send(cid, "Matn bo'sh. Qayta yuboring yoki /cancel")
+            return True
+        u.state = {"s": "adm_bc2", "t": body, "w": st.get("w") or "all"}
+        db.commit()
+        TG.send(cid, *bc_preview(db, body, u.state["w"]))
         return True
     if s == "adm_find":
         x = find_user(db, text)

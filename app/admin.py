@@ -249,6 +249,20 @@ async def user_message(uid: int, request: Request, db=Depends(get_db), _=Depends
     return {"ok": True}
 
 
+@router.post("/api/broadcast")
+async def broadcast(request: Request, db=Depends(get_db), actor=Depends(auth)):
+    """Umumiy xabar. dry=true — faqat oluvchilar sonini qaytaradi (tasdiqlash oynasi uchun)."""
+    b = await request.json()
+    text, who = str(b.get("text") or "").strip(), str(b.get("audience") or "all")
+    if who not in TW.AUDIENCES:
+        raise HTTPException(400, "Oluvchilar guruhi noto'g'ri")
+    if b.get("dry"):
+        return {"recipients": len(TW.audience(db, who))}
+    if not text:
+        raise HTTPException(400, "Matn bo'sh")
+    return {"ok": True, "recipients": TW.broadcast(db, text, who, f"admin:{actor}")}
+
+
 # ─── kuzatuvlar, do'konlar, to'lovlar, audit ────────────────────────────────────
 
 @router.get("/api/watches")

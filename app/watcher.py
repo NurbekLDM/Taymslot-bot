@@ -273,6 +273,34 @@ def emit(db, user_id: int, type_: str, payload: dict, dedupe: str) -> bool:
     return True
 
 
+AUDIENCES = {"all": "Hamma foydalanuvchilar", "shops": "Do'koni ulanganlar", "watching": "Faol kuzatuvi borlar"}
+
+
+def audience(db, who: str = "all") -> list[int]:
+    """Umumiy xabar oluvchilar: botni to'xtatmagan va bloklanmagan foydalanuvchilar."""
+    st = select(D.User.id).where(D.User.chat_ok.is_(True), D.User.is_blocked.is_(False)).order_by(D.User.id)
+    if who == "shops":
+        st = st.where(D.User.id.in_(select(D.Shop.user_id).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None))))
+    elif who == "watching":
+        st = st.where(D.User.id.in_(select(W.user_id).where(W.status == "ACTIVE")))
+    return list(db.scalars(st))
+
+
+def broadcast(db, text: str, who: str = "all", actor: str = "admin") -> int:
+    """Umumiy xabarni navbatga qo'yish (yuboruvchi Telegram limitiga rioya qilib tarqatadi). -> oluvchilar soni."""
+    text = (text or "").strip()[:3500]
+    if not text:
+        raise ServiceError("EMPTY", "Matn bo'sh")
+    if who not in AUDIENCES:
+        raise ServiceError("BAD_AUDIENCE", "Oluvchilar guruhi noto'g'ri")
+    ids, stamp = audience(db, who), _clock.time_ns()
+    for uid in ids:
+        emit(db, uid, "ADMIN_MESSAGE", {"text": text}, f"bc:{stamp}:{uid}")
+    audit(db, None, "ADMIN_BROADCAST", "success", actor, {"audience": who, "recipients": len(ids), "text": text[:200]})
+    db.commit()
+    return len(ids)
+
+
 def _notify_admin(db, w: W, shop: D.Shop, b: B, start, end, old_from=None, old_to=None) -> None:
     """Slot olindi / surildi — adminlarga ham xabar (kim, qaysi do'kon, qancha yechildi)."""
     user = db.get(D.User, w.user_id)

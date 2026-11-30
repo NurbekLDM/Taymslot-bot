@@ -950,3 +950,39 @@ def test_dead_session_is_revived_with_the_refresh_token_once(env):
     assert U.usable(env.db) == [1, 2] and U.token(env.db, 2) != old
     U.mark_dead(env.db, "Uzum 400", 2)                                     # 10 daqiqa ichida yana o'lsa — qayta urinilmaydi, admin ko'radi
     assert U.usable(env.db) == [1] and U._row(env.db, 2).status == "EXPIRED"
+
+
+def test_broadcast_goes_to_everyone_who_can_be_reached(env):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    stopped = D.User(tg_id=2001, name="Ketgan", lang="uz", chat_ok=False)
+    banned = D.User(tg_id=2002, name="Bloklangan", lang="uz", is_blocked=True)
+    plain = D.User(tg_id=2003, name="Do'konsiz", lang="ru")
+    env.db.add_all([stopped, banned, plain])
+    env.db.commit()
+    assert set(TW.audience(env.db)) == {env.user.id, plain.id} and TW.audience(env.db, "shops") == [env.user.id]
+    c, h = TestClient(app), {"X-Requested-With": "taymslot"}
+    assert c.post("/api/login", json={"login": "admin", "password": "admin-pass"}).status_code == 200
+    assert c.post("/api/broadcast", json={"audience": "all", "dry": True}, headers=h).json() == {"recipients": 2}
+    assert not events(env, "ADMIN_MESSAGE") and c.post("/api/broadcast", json={"text": " ", "audience": "all"}, headers=h).status_code == 400
+    assert c.post("/api/broadcast", json={"text": "Yangilik <b>", "audience": "all"}, headers=h).json()["recipients"] == 2
+    env.db.expire_all()
+    ev = events(env, "ADMIN_MESSAGE")
+    assert {e.user_id for e in ev} == {env.user.id, plain.id} and BOT.render(env.db, ev[0], env.user)[0] == "Yangilik &lt;b&gt;"
+    assert TW.broadcast(env.db, "Faqat do'konlilarga", "shops") == 1 and len(events(env, "ADMIN_MESSAGE")) == 3
+
+
+def test_admin_broadcasts_from_the_bot_after_a_preview(env, monkeypatch):
+    from app import botadmin as BA
+    monkeypatch.setattr(BA, "allowed", lambda u: True)
+    cq = {"id": "q", "message": {"message_id": 9, "chat": {"id": 1001}}}
+    BA.on_callback(env.db, env.user, cq, ["bc"])
+    assert env.user.state == {"s": "adm_bc"} and BA.on_text(env.db, env.user, 1001, "Salom hammaga")
+    assert env.user.state["s"] == "adm_bc2" and "Salom hammaga" in env.tg.sent[-1][1]["text"] and not events(env, "ADMIN_MESSAGE")
+    BA.on_callback(env.db, env.user, cq, ["bcw", "shops"])
+    assert env.user.state["w"] == "shops"
+    BA.on_callback(env.db, env.user, cq, ["bcy"])
+    assert env.user.state is None and [e.payload for e in events(env, "ADMIN_MESSAGE")] == [{"text": "Salom hammaga"}]
+    BA.on_callback(env.db, env.user, cq, ["bcy"])                          # ikki marta bosilsa — qayta yuborilmaydi
+    assert len(events(env, "ADMIN_MESSAGE")) == 1
