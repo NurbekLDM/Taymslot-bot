@@ -257,7 +257,9 @@ def usable(db) -> list[int]:
 def phone(db, sid: int | None) -> str:
     row = _row(db, sid or 1)
     v = (row.phone if row is not None else None) or (D.cfg(db).get("managerPhone") if (sid or 1) == 1 else None)
-    return str(v or "").strip()
+    v = str(v or "").strip()
+    bare = v.replace(" ", "").replace("-", "").removeprefix("+")
+    return bare[3:] if bare.isdigit() and len(bare) == 12 and bare.startswith("998") else v   # hamma joyda bir xil: 9 xonali («934840312»)
 
 
 def sid_of(db, shop_ext: str) -> int:
