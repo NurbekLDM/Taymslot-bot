@@ -20,7 +20,7 @@ log = logging.getLogger("taymslot.workers")
 stop = threading.Event()
 state = {"fast_at": None, "sync_at": None, "checked": 0}
 LANE_MAX = 20
-FAST_PAUSE = 0.25                                                  # muddati kelgan kuzatuv ko'pi bilan shuncha kutadi (doimiy jarayon; baza mahalliy bo'lsa arzon)
+FAST_PAUSE = 0.1                                                  # muddati kelgan kuzatuv ko'pi bilan shuncha kutadi (doimiy jarayon; baza mahalliy bo'lsa arzon)
 
 
 def fast_once(db, c: dict, until: float | None = None) -> None:
