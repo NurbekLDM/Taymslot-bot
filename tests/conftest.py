@@ -28,9 +28,6 @@ def env():
     TW.SLOT_CACHE_SECONDS = 0                                          # testlar har tekshiruvda soxta Uzum'ni ko'rsin
     TW._slot_cache.clear()
     TW._refused.clear()
-    TW._turn.clear()
-    U._seen_by.clear()
-    U._revived.clear()
     db = D.SessionLocal()
     user = D.User(tg_id=1001, name="Ali", lang="uz", balance=1_000_000, sub_until=D.now() + timedelta(days=30), trial_used=True)
     db.add(user)

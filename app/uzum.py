@@ -262,28 +262,6 @@ def phone(db, sid: int | None) -> str:
     return bare[3:] if bare.isdigit() and len(bare) == 12 and bare.startswith("998") else v   # hamma joyda bir xil: 9 xonali («934840312»)
 
 
-_seen_by: dict[int, set[str]] = {}                               # akkaunt → shu akkaunt ko'radigan do'konlar (sinxronda yangilanadi)
-
-
-def note_seen(sid: int, exts) -> None:
-    _seen_by[sid] = {str(x) for x in exts}
-
-
-def drop_seen(sid: int, shop_ext: str) -> None:
-    _seen_by.get(sid, set()).discard(str(shop_ext))
-
-
-def pollers(db, shop_ext: str) -> list[int]:
-    """Do'kon slotlarini so'ray oladigan akkauntlar: asosiysi birinchi, keyin shu do'konni ko'radigan boshqa ishlayotgan akkauntlar.
-    Sotuvchi ikki raqamni ham Menejer qilib qoldirsa — so'rovlar navbat bilan ketadi va do'kon ikki barobar tez tekshiriladi."""
-    prim, ext = sid_of(db, shop_ext), str(shop_ext)
-    extra = [s for s in sorted(_seen_by) if s != prim and ext in _seen_by[s]]
-    if not extra:
-        return [prim]
-    ok = set(usable(db))
-    return [prim] + [s for s in extra if s in ok]
-
-
 def sid_of(db, shop_ext: str) -> int:
     """Do'kon qaysi akkaunt orqali ishlaydi."""
     return db.scalar(select(D.Shop.session_id).where(D.Shop.external_id == str(shop_ext))) or 1
@@ -561,11 +539,11 @@ def _int(v):
     return int(v) if str(v).isdigit() else v
 
 
-def time_slots_get(db, shop_id: str, invoice_id: str, pool_source: str, time_from_ms: int, sid: int | None = None) -> list[dict]:
+def time_slots_get(db, shop_id: str, invoice_id: str, pool_source: str, time_from_ms: int) -> list[dict]:
     """timeFrom = so'rov haqiqatda jo'natilgan paytdagi «hozir + 1 soat» (chaqiruvchi callable berishi mumkin)."""
     def body():
         return {"invoiceIds": [_int(invoice_id)], "poolSource": pool_source, "timeFrom": int(time_from_ms() if callable(time_from_ms) else time_from_ms)}
-    data = _payload(Cabinet(db, sid or sid_of(db, shop_id)).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/get", body=body))
+    data = _payload(Cabinet(db, sid_of(db, shop_id)).request("POST", f"/api/seller/shop/{shop_id}/v2/invoice/time-slot/get", body=body))
     if isinstance(data, dict):
         data = data.get("timeSlots")
     return [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
