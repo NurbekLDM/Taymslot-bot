@@ -20,7 +20,7 @@ log = logging.getLogger("taymslot.workers")
 stop = threading.Event()
 state = {"fast_at": None, "sync_at": None, "checked": 0}
 LANE_MAX = 20
-FAST_PAUSE = 0.25                                                  # muddati kelgan kuzatuv ko'pi bilan shuncha kutadi (doimiy jarayon; baza mahalliy bo'lsa arzon)
+FAST_PAUSE = 0.1                                                  # muddati kelgan kuzatuv ko'pi bilan shuncha kutadi (doimiy jarayon; baza mahalliy bo'lsa arzon)
 
 
 def fast_once(db, c: dict, until: float | None = None) -> None:
@@ -61,6 +61,15 @@ def sync_once(db, c: dict, until: float | None = None) -> None:
     now = D.now()
     shops = list(db.scalars(select(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None)).order_by(D.Shop.synced_at.is_(None).desc(), D.Shop.synced_at)))
     seen: dict[int, set[str]] = {}
+    ids = U.usable(db)
+    if len(ids) > 1 and time.monotonic() - state.get("seen_at", 0) > 60:   # qaysi akkaunt qaysi do'konni ko'radi: ikkalasi ko'rsa — navbat bilan so'raladi
+        state["seen_at"] = time.monotonic()
+        for sid in ids:
+            try:
+                seen[sid] = {s["id"] for s in U.list_shops(db, sid)}
+                U.note_seen(sid, seen[sid])
+            except Exception as e:  # noqa: BLE001
+                log.warning("akkaunt %s do'konlari o'qilmadi: %s", sid, getattr(e, "message", e))
     for shop in shops:
         if stop.is_set() or (until is not None and time.monotonic() > until):
             break

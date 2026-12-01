@@ -419,15 +419,31 @@ def lanes(db, now: datetime | None = None) -> dict[int, int]:
     """Har menejer akkauntida nechta alohida so'rov «yo'lagi» bor: bitta so'rovni bo'lishadigan kuzatuvlar bitta yo'lak, ertaroq qidirayotgani — alohida.
     Uzum limiti akkauntga: akkaunt ko'p bo'lsa har birida yo'lak kam, tekshiruv tez."""
     now = now or _now()
-    keys: dict[int, set] = {}
+    keys: dict[tuple, list[int]] = {}
     shops: dict = {}
     for w in db.scalars(select(W).where((W.status == "ACTIVE") | ((W.status == "BOOKED") & W.seek_earlier.is_(True)))):
         if w.shop_id not in shops:
             shops[w.shop_id] = db.get(D.Shop, w.shop_id)
         shop = shops[w.shop_id]
-        keys.setdefault((shop.session_id if shop is not None else None) or 1, set()).add(
-            ("w", w.id) if shop is None or seeking(w) or not w.stock_id else _slot_key(w, shop, now))
-    return {sid: len(k) for sid, k in keys.items()}
+        key = ("w", w.id) if shop is None or seeking(w) or not w.stock_id else _slot_key(w, shop, now)
+        if key not in keys:
+            keys[key] = U.pollers(db, shop.external_id) if shop is not None else [1]
+    out: dict[int, float] = {}
+    for accs in keys.values():                                        # yo'lak so'rovlari o'z akkauntlari orasida teng bo'linadi
+        for a in accs:
+            out[a] = out.get(a, 0) + 1 / len(accs)
+    return {a: (int(v) if abs(v - round(v)) < 1e-9 else v) for a, v in out.items()}
+
+
+_turn: dict[tuple, int] = {}                                      # yo'lak → navbat hisoblagichi (qaysi akkaunt so'raydi)
+
+
+def _poll_gap(db, w: W, shop: D.Shop, c: dict) -> timedelta:
+    """Keyingi tekshiruvgacha oraliq: do'konni k ta akkaunt ko'rsa — k barobar tez, lekin hech bir akkaunt ~1 so'rov/s dan oshmaydi."""
+    accs = U.pollers(db, shop.external_id)
+    loads = c.get("_lanes") or {}
+    busiest = max(float(loads.get(a) or 1 / len(accs)) for a in accs)
+    return max(_interval(w, c) / len(accs), timedelta(seconds=REQ_GAP * busiest))
 
 
 def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
@@ -439,8 +455,25 @@ def poll(db, w: W, shop: D.Shop, now: datetime) -> list[dict]:
     if hit is not None and _clock.monotonic() - hit[0] < SLOT_CACHE_SECONDS:
         return [dict(s) for s in hit[1]]
     t0 = _clock.monotonic()
-    rows = U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
-                            lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)))
+    accs = U.pollers(db, shop.external_id)
+    if len(_turn) > 2000:
+        _turn.clear()
+    _turn[key] = _turn.get(key, 0) + 1
+    sid = accs[_turn[key] % len(accs)]
+
+    def ask(account: int) -> list[dict]:
+        return U.time_slots_get(db, shop.external_id, w.invoice_external_id, w.pool_source or "FULLFILMENT",
+                                lambda: ms(max(max(now, _now()) + SLOT_LEAD, first)), sid=account)
+    try:
+        rows = ask(sid)
+    except (U.SessionExpired, U.AccessForbidden, U.CabinetNotConnected) as e:
+        if sid == accs[0]:
+            raise
+        U.drop_seen(sid, shop.external_id)                            # qo'shimcha akkaunt bu do'konni endi ko'rmaydi: asosiysi bilan davom etiladi
+        if isinstance(e, U.SessionExpired):
+            U.mark_dead(db, e.message, sid)
+        log.warning("qo'shimcha akkaunt %s do'kon %s ni so'ray olmadi: %s", sid, shop.external_id, e.message)
+        rows = ask(accs[0])
     if w.id is not None:
         if len(_polled) > 5000:
             _polled.clear()
@@ -1002,7 +1035,7 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
         db.commit()
         return out
     w.failures, w.forbidden_count, w.last_error = 0, 0, None
-    w.next_check_at = now + max(_interval(w, c), timedelta(seconds=REQ_GAP * int((c.get("_lanes") or {}).get(shop.session_id or 1) or 1))) * _speed(False)
+    w.next_check_at = now + _poll_gap(db, w, shop, c) * _speed(False)
     if seek:
         return _earlier(db, w, shop, slots, c, now)
     ref = _refused.get(w.id)

@@ -986,3 +986,34 @@ def test_admin_broadcasts_from_the_bot_after_a_preview(env, monkeypatch):
     assert env.user.state is None and [e.payload for e in events(env, "ADMIN_MESSAGE")] == [{"text": "Salom hammaga"}]
     BA.on_callback(env.db, env.user, cq, ["bcy"])                          # ikki marta bosilsa — qayta yuborilmaydi
     assert len(events(env, "ADMIN_MESSAGE")) == 1
+
+
+def test_shop_seen_by_two_accounts_is_polled_by_both_in_turn_twice_as_fast(env, monkeypatch):
+    U.login(env.db, "901112233", "pw")
+    w = mk(env)
+    assert U.pollers(env.db, env.shop.external_id) == [1] and TW.lanes(env.db) == {1: 1}
+    U.note_seen(1, {env.shop.external_id})
+    U.note_seen(2, {env.shop.external_id})
+    try:
+        assert U.pollers(env.db, env.shop.external_id) == [1, 2] and TW.lanes(env.db) == {1: 0.5, 2: 0.5}
+        real, used = U.time_slots_get, []
+
+        def spy(*a, sid=None, **k):
+            used.append(sid)
+            return real(*a, sid=sid, **k)
+        monkeypatch.setattr(U, "time_slots_get", spy)
+        c = {**D.cfg(env.db), "fboIntervalSeconds": 1, "_lanes": TW.lanes(env.db)}
+        for _ in range(4):
+            TW._slot_cache.clear()
+            now = D.now()
+            assert TW.check(env.db, w, c, now) in ("none", "found")
+        assert sorted(used) == [1, 1, 2, 2] and used[0] != used[1]            # navbat bilan: 1, 2, 1, 2
+        gap = (D.aware(w.next_check_at) - now).total_seconds()
+        assert 0.5 <= gap <= 0.75                                              # bitta akkauntdagi ~1,2 s o'rniga ~0,6 s
+        env.fake.visible[U.token(env.db, 2)] = set()                           # sotuvchi ikkinchi raqamni o'chirdi → 403 emas, do'kon ko'rinmaydi
+        monkeypatch.setattr(U, "time_slots_get", lambda *a, sid=None, **k: (_ for _ in ()).throw(U.AccessForbidden("403", 403)) if sid == 2 else real(*a, sid=sid, **k))
+        TW._slot_cache.clear()
+        TW._turn.clear()
+        assert TW.check(env.db, w, c, D.now()) in ("none", "found") and U.pollers(env.db, env.shop.external_id) == [1]   # asosiy akkaunt bilan davom etadi
+    finally:
+        U._seen_by.clear()
