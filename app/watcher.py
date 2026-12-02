@@ -1041,6 +1041,15 @@ def check(db, w: W, c: dict | None = None, now: datetime | None = None) -> str:
             out = book(db, w, shop, s1, trigger="AUTO", actor=w.consent_by or "watcher", c=c, now=now)
             if out != "taken" or w.status != "ACTIVE":
                 break
+        if out == "taken":                                            # tashxis: rad etilgan slot Uzum javobida hali turibdimi? (turgan bo'lsa — «boshqa oldi» emas)
+            try:
+                _slot_cache.pop(_slot_key(w, shop, now), None)
+                again = {ms(s["from"]) for s in poll(db, w, shop, _now()) if _free(s)}
+                audit(db, w, "TIMESLOT_RECHECK", "success", "watcher", {"slotFrom": iso(first["from"]), "stillListed": ms(first["from"]) in again,
+                                                                         "afterMs": int((_now() - now).total_seconds() * 1000)})
+                db.commit()
+            except Exception:  # noqa: BLE001 — tashxis kuzatuvni buzmaydi
+                db.rollback()
         return out
     key = f"{ms(first['from'])}"
     if w.notified_key != key:                                         # bitta eng erta slot uchun bir marta

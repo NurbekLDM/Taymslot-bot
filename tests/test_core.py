@@ -75,7 +75,7 @@ def test_taken_slot_is_set_aside_and_watch_goes_on(env):
     env.fake.fail["set"] = "taken"
     assert TW.check(env.db, w) == "taken"                             # shu javobdagi uchala mos slotga ham urinildi, hammasini boshqa olgan
     assert w.status == "ACTIVE" and [b.status for b in env.db.scalars(select(D.Booking))] == ["FAILED"] * 3
-    assert len(env.fake.gets) == 1 + gets0 and env.db.scalars(select(D.Audit).where(D.Audit.action == "TIMESLOT_BOOK")).first().details["choices"] == 3
+    assert len(env.fake.gets) == 2 + gets0 and env.db.scalars(select(D.Audit).where(D.Audit.action == "TIMESLOT_RECHECK")).one().details["stillListed"] is True and env.db.scalars(select(D.Audit).where(D.Audit.action == "TIMESLOT_BOOK")).first().details["choices"] == 3
     env.fake.fail.clear()
     assert TW.check(env.db, w) == "none"                              # rad etilgan slotlar 2 daqiqa chetda; kuzatuv davom etadi
 
