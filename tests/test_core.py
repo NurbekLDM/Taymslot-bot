@@ -986,3 +986,24 @@ def test_admin_broadcasts_from_the_bot_after_a_preview(env, monkeypatch):
     assert env.user.state is None and [e.payload for e in events(env, "ADMIN_MESSAGE")] == [{"text": "Salom hammaga"}]
     BA.on_callback(env.db, env.user, cq, ["bcy"])                          # ikki marta bosilsa — qayta yuborilmaydi
     assert len(events(env, "ADMIN_MESSAGE")) == 1
+
+
+def test_admin_broadcasts_a_photo_with_caption_as_an_exact_copy(env, monkeypatch):
+    from app import botadmin as BA
+    monkeypatch.setattr(BA, "allowed", lambda u: True)
+    other = D.User(tg_id=2003, name="Boshqa", lang="uz")
+    env.db.add(other)
+    env.db.commit()
+    cq = {"id": "q", "message": {"message_id": 9, "chat": {"id": 1001}}}
+    BA.on_callback(env.db, env.user, cq, ["bc"])
+    photo = {"message_id": 77, "photo": [{"file_id": "f1"}], "caption": "224 talik nakladnoy uchun taymslot olib berdi"}
+    assert BA.on_text(env.db, env.user, 1001, "", 77, photo)                # matn bo'sh — «Matn bo'sh» demaydi
+    assert env.user.state["s"] == "adm_bc2" and env.user.state["c"] == {"chat": 1001, "mid": 77}
+    assert ("copyMessage", {"chat_id": 1001, "from_chat_id": 1001, "message_id": 77}) in env.tg.sent and "Matn bo'sh" not in str(env.tg.sent)
+    BA.on_callback(env.db, env.user, cq, ["bcy"])
+    ev = events(env, "ADMIN_MESSAGE")
+    assert env.user.state is None and len(ev) == 2 and all(e.payload == {"copy": {"chat": 1001, "mid": 77}} for e in ev)
+    env.tg.sent.clear()
+    assert BOT.dispatch(env.db) == 2
+    assert sorted(p["chat_id"] for m, p in env.tg.sent if m == "copyMessage" and p["message_id"] == 77) == [1001, 2003]
+    assert not any(m == "sendMessage" for m, _ in env.tg.sent)

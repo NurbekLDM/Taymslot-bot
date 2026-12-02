@@ -52,8 +52,16 @@ def home(db) -> tuple[str, dict]:
                    [("🔑 Uzum akkaunt", "a:uz"), ("🔎 Diagnostika", "a:diag")], [("📣 Hammaga xabar", "a:bc")]]))
 
 
-def bc_preview(db, text: str, who: str) -> tuple[str, dict]:
+MEDIA = ("photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker")
+
+
+def bc_preview(db, text: str, who: str, media: bool = False) -> tuple[str, dict]:
     n = len(TW.audience(db, who))
+    if media:
+        pick = [[(("● " if k == who else "") + name, f"a:bcw:{k}")] for k, name in TW.AUDIENCES.items()]
+        return (f"📣 <b>Umumiy xabar</b>\n\nOluvchilar: <b>{E(TW.AUDIENCES[who])}</b> — {n} ta\n\nFoydalanuvchi yuqoridagi xabarni aynan shunday ko'radi "
+                "(«Forwarded from» yozuvisiz).\n\n⚠️ Yuborilguncha asl xabaringizni o'chirmang.\nAlmashtirish uchun yangisini yuboring.",
+                TG.kb(pick + [[(f"✅ Yuborish ({n} ta)", "a:bcy"), ("✖️ Bekor qilish", "a:bcn")]]))
     pick = [[(("● " if k == who else "") + name, f"a:bcw:{k}")] for k, name in TW.AUDIENCES.items()]
     return (f"📣 <b>Umumiy xabar</b>\n\nOluvchilar: <b>{E(TW.AUDIENCES[who])}</b> — {n} ta\n\nFoydalanuvchi shunday ko'radi:\n———\n{E(text)}\n———\n\n"
             "Matnni almashtirish uchun yangisini yuboring.",
@@ -290,10 +298,11 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         ask({"s": "adm_ul"}, "🔑 <b>Uzum'ga kirish</b>\n\nMenejer akkauntining <b>loginini</b> yuboring (telefon raqami yoki email).\n\n"
                              "Yangi akkaunt bo'lsa — qo'shiladi, bor akkaunt bo'lsa — sessiyasi yangilanadi.")
     elif act == "bc":
-        ask({"s": "adm_bc"}, "📣 <b>Hammaga xabar</b>\n\nXabar matnini yuboring. Yuborishdan oldin ko'rib, tasdiqlaysiz.")
+        ask({"s": "adm_bc"}, "📣 <b>Hammaga xabar</b>\n\nXabar matnini yoki rasm / video / faylni (izohi bilan) yuboring. Boshqa chatdan forward qilsangiz ham bo'ladi. "
+                             "Yuborishdan oldin ko'rib, tasdiqlaysiz.")
     elif act in ("bcw", "bcy", "bcn"):
         st = u.state or {}
-        if st.get("s") != "adm_bc2" or not st.get("t"):
+        if st.get("s") != "adm_bc2" or not (st.get("t") or st.get("c")):
             return TG.answer(cq["id"], "Eskirgan tugma", True)
         if act == "bcn":
             u.state = None
@@ -302,10 +311,10 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         if act == "bcw" and arg in TW.AUDIENCES:
             u.state = {**st, "w": arg}
             db.commit()
-            return show(*bc_preview(db, st["t"], arg))
+            return show(*bc_preview(db, st.get("t") or "", arg, bool(st.get("c"))))
         if act == "bcy":
             u.state = None
-            n = TW.broadcast(db, st["t"], st.get("w") or "all", _actor(u))
+            n = TW.broadcast(db, st.get("t") or "", st.get("w") or "all", _actor(u), copy=st.get("c"))
             return show(f"✅ Xabar {n} ta foydalanuvchiga navbatga qo'yildi. Bir necha soniya ichida yetib boradi.", TG.kb([[("⬅️ Admin menyusi", "a:home")]]))
         TG.answer(cq["id"], "Eskirgan tugma", True)
     elif act == "diag":
@@ -352,7 +361,7 @@ def on_callback(db, u: D.User, cq: dict, p: list[str]) -> None:
         TG.answer(cq["id"], "Eskirgan tugma", True)
 
 
-def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None) -> bool:
+def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None, msg: dict | None = None) -> bool:
     """Admin holatidagi matn. -> True: xabar shu yerda ishlandi."""
     st = u.state or {}
     s = st.get("s") or ""
@@ -407,6 +416,18 @@ def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None) -> bool:
         db.commit()
         TG.send(cid, f"✅ Saqlandi: {E(name)}")
         TG.send(cid, *settings_view(db))
+        return True
+    if s in ("adm_bc", "adm_bc2") and mid and any((msg or {}).get(k) for k in MEDIA):
+        u.state = {"s": "adm_bc2", "t": ((msg or {}).get("caption") or "")[:200], "c": {"chat": cid, "mid": mid}, "w": st.get("w") or "all"}
+        db.commit()
+        try:
+            TG.copy(cid, cid, mid)                                        # admin o'zi ko'radi: foydalanuvchiga xuddi shunday boradi
+        except TG.TgError as e:
+            u.state = {"s": "adm_bc"}
+            db.commit()
+            TG.send(cid, f"Bu xabarni ko'chirib bo'lmadi: {E(e.description)}\nBoshqasini yuboring yoki /cancel")
+            return True
+        TG.send(cid, *bc_preview(db, "", u.state["w"], True))
         return True
     if s in ("adm_bc", "adm_bc2"):
         body = text.strip()[:3500]

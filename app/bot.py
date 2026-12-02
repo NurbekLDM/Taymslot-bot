@@ -189,7 +189,7 @@ def render(db, ev: D.Event, u: D.User) -> tuple[str, dict | None] | None:
     if ty == "SUB_GRANT":
         return t(L, "ev_grant", until=E(str(p.get("until") or "—"))), None
     if ty == "ADMIN_MESSAGE":
-        return E(str(p.get("text") or "")), None
+        return E(str(p.get("text") or "")) or ("" if p.get("copy") else "—"), None
     if ty == "MANAGER_CHANGE":
         return t(L, "ev_mgr_change", shops=E(", ".join(str(x) for x in p.get("shops") or [])), new=E(str(p.get("new") or "")), old=E(str(p.get("old") or ""))), None
     if ty == "MANAGER_MOVED":
@@ -240,7 +240,11 @@ def dispatch(db, limit: int = 50) -> int:
                 ev.status = "SKIPPED"
                 db.commit()
                 continue
-            TG.send(u.tg_id, out[0], out[1], silent=ev.type in SILENT)
+            cp = (ev.payload or {}).get("copy") if ev.type == "ADMIN_MESSAGE" else None
+            if cp:                                                        # rasmli / faylli umumiy xabar: adminning xabari aynan ko'chiriladi
+                TG.copy(u.tg_id, cp["chat"], cp["mid"])
+            else:
+                TG.send(u.tg_id, out[0], out[1], silent=ev.type in SILENT)
             ev.status, ev.sent_at = "SENT", D.now()
             sent += 1
         except TG.TgError as e:
@@ -569,7 +573,7 @@ def on_message(db, msg: dict) -> None:
         elif key == "m_new":
             start_new(db, u, cid)
         return
-    if ADM.on_text(db, u, cid, text, msg.get("message_id")):
+    if ADM.on_text(db, u, cid, text, msg.get("message_id"), msg):
         return
     st = u.state or {}
     s = st.get("s")

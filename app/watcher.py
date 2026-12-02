@@ -286,17 +286,18 @@ def audience(db, who: str = "all") -> list[int]:
     return list(db.scalars(st))
 
 
-def broadcast(db, text: str, who: str = "all", actor: str = "admin") -> int:
-    """Umumiy xabarni navbatga qo'yish (yuboruvchi Telegram limitiga rioya qilib tarqatadi). -> oluvchilar soni."""
+def broadcast(db, text: str, who: str = "all", actor: str = "admin", copy: dict | None = None) -> int:
+    """Umumiy xabarni navbatga qo'yish (yuboruvchi Telegram limitiga rioya qilib tarqatadi). -> oluvchilar soni.
+    copy={"chat", "mid"} — matn o'rniga adminning shu xabari (rasm, video, fayl + izoh) aynan ko'chiriladi."""
     text = (text or "").strip()[:3500]
-    if not text:
+    if not text and not copy:
         raise ServiceError("EMPTY", "Matn bo'sh")
     if who not in AUDIENCES:
         raise ServiceError("BAD_AUDIENCE", "Oluvchilar guruhi noto'g'ri")
     ids, stamp = audience(db, who), _clock.time_ns()
     for uid in ids:
-        emit(db, uid, "ADMIN_MESSAGE", {"text": text}, f"bc:{stamp}:{uid}")
-    audit(db, None, "ADMIN_BROADCAST", "success", actor, {"audience": who, "recipients": len(ids), "text": text[:200]})
+        emit(db, uid, "ADMIN_MESSAGE", {"copy": copy} if copy else {"text": text}, f"bc:{stamp}:{uid}")
+    audit(db, None, "ADMIN_BROADCAST", "success", actor, {"audience": who, "recipients": len(ids), "text": text[:200], **({"media": True} if copy else {})})
     db.commit()
     return len(ids)
 

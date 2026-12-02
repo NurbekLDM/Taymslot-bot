@@ -78,6 +78,11 @@ def send(chat_id: int, text: str, markup: dict | None = None, silent: bool = Fal
                       disable_notification=silent or None, link_preview_options={"is_disabled": True})
 
 
+def copy(chat_id: int, from_chat_id: int, message_id: int) -> Any:
+    """Xabarni aynan o'zidek (rasm, video, fayl, izoh va formatlash bilan) ko'chirish — «Forwarded from» yozuvisiz."""
+    return api().call("copyMessage", chat_id=chat_id, from_chat_id=from_chat_id, message_id=message_id)
+
+
 def edit(chat_id: int, message_id: int, text: str, markup: dict | None = None) -> Any:
     try:
         return api().call("editMessageText", chat_id=chat_id, message_id=message_id, text=text[:4096], parse_mode="HTML",
