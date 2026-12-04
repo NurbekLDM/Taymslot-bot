@@ -37,7 +37,7 @@ class FakeUzum:
         stock = {"id": 77, "title": "Toshkent FBO ombori", "address": "Toshkent sh.", "poolSource": "FULLFILMENT"}
         self.invoices: dict[int, dict[int, dict]] = {
             110414: {
-                8002: {"id": 8002, "invoiceNumber": 1100010010021, **status_fields("CREATED"), "remainingAmountOfUpdates": 2, "timeSlotReservation": None, "stock": dict(stock)},
+                8002: {"id": 8002, "invoiceNumber": 1100010010021, "totalToStock": 224, **status_fields("CREATED"), "remainingAmountOfUpdates": 2, "timeSlotReservation": None, "stock": dict(stock)},
                 8006: {"id": 8006, "invoiceNumber": 1100010010061, **status_fields("CREATED"), "remainingAmountOfUpdates": 1, "timeSlotReservation": None, "stock": dict(stock)},
                 8001: {"id": 8001, "invoiceNumber": 1100010010011, **status_fields("ACCEPTED"), "remainingAmountOfUpdates": 0, "timeSlotReservation": None, "stock": dict(stock)},
             },

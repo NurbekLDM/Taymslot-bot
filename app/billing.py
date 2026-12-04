@@ -88,6 +88,39 @@ def welcome(db, user: D.User) -> int:
     return amount
 
 
+REF_NOTE = "Taklif bonusi"
+
+
+def referral_bonus(db) -> int:
+    return max(0, int(D.cfg(db).get("referralBonus") or 0))
+
+
+def referral_reward(db, user: D.User) -> tuple[D.User, int] | None:
+    """Taklif bonusi: taklif qilingan foydalanuvchi O'Z do'konini ulab, kuzatuv yoqqanda taklif qiluvchiga BIR MARTA beriladi.
+    Do'kon foydalanuvchi botga kirgandan keyin birinchi marta ulangan bo'lishi shart (eski do'konni yangi akkauntga ko'chirish sanalmaydi).
+    -> (taklif qiluvchi, summa) yoki None. Commit chaqiruvchida."""
+    amount = referral_bonus(db)
+    if user is None or not user.ref_by or user.ref_paid_at is not None or amount <= 0:
+        return None
+    inviter = db.get(D.User, user.ref_by)
+    if inviter is None or inviter.id == user.id or inviter.is_blocked:
+        return None
+    joined = D.aware(user.created_at)
+    shops = db.scalars(select(D.Shop).where(D.Shop.user_id == user.id, D.Shop.is_active.is_(True)))
+    if not any(joined is None or D.aware(s.created_at) >= joined for s in shops):
+        return None
+    user.ref_paid_at = D.now()
+    _pay(db, inviter, "BONUS", amount, f"{REF_NOTE}: {(user.name or user.username or str(user.tg_id))[:80]}", "system")
+    return inviter, amount
+
+
+def referral_stats(db, user_id: int) -> dict:
+    invited = db.scalar(select(func.count()).select_from(D.User).where(D.User.ref_by == user_id)) or 0
+    paid = db.scalar(select(func.count()).select_from(D.User).where(D.User.ref_by == user_id, D.User.ref_paid_at.is_not(None))) or 0
+    total = db.scalar(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.user_id == user_id, D.Payment.kind == "BONUS", D.Payment.note.like(REF_NOTE + "%"))) or 0
+    return {"invited": invited, "paid": paid, "total": int(total)}
+
+
 def _pay(db, user: D.User, kind: str, amount: int, note: str | None, actor: str) -> D.Payment:
     user.balance = int(user.balance or 0) + int(amount)
     p = D.Payment(user_id=user.id, kind=kind, amount=int(amount), balance_after=user.balance, note=(note or None) and note[:500], actor=actor[:100])

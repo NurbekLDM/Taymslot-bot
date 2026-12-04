@@ -3,5 +3,6 @@ uvicorn[standard]>=0.30
 SQLAlchemy>=2.0.30
 httpx>=0.27
 cryptography>=42
+Pillow>=10.1             # surilgan nakladnoy uchun rasmli xabar (bo'lmasa xabar rasmsiz ketadi)
 psycopg[binary]>=3.2      # faqat PostgreSQL ishlatilsa kerak
 pytest>=8                 # testlar

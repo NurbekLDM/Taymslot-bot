@@ -1007,3 +1007,81 @@ def test_admin_broadcasts_a_photo_with_caption_as_an_exact_copy(env, monkeypatch
     assert BOT.dispatch(env.db) == 2
     assert sorted(p["chat_id"] for m, p in env.tg.sent if m == "copyMessage" and p["message_id"] == 77) == [1001, 2003]
     assert not any(m == "sendMessage" for m, _ in env.tg.sent)
+
+
+def test_referral_bonus_is_paid_once_when_the_invited_seller_connects_a_shop_and_starts_a_watch(env):
+    D.set_cfg(env.db, {"referralBonus": 5000})
+    _msg(env, f"/start ref{env.user.id}", uid=3001)                         # yangi odam taklif havolasi bilan kirdi
+    friend = env.db.scalar(select(D.User).where(D.User.tg_id == 3001))
+    assert friend.ref_by == env.user.id and BOT.render(env.db, events(env, "REF_JOINED")[0], env.user)[0].count("5 000") == 1
+    _msg(env, f"/start ref{friend.id}")                                     # eski foydalanuvchi birovning havolasini bossa — sanalmaydi
+    env.db.refresh(env.user)
+    assert env.user.ref_by is None
+    inviter = D.User(tg_id=3002, name="Vali", lang="uz")
+    env.db.add(inviter)
+    env.db.flush()
+    env.user.ref_by = inviter.id                                            # Ali — Vali taklif qilgan sotuvchi; do'koni bor
+    env.db.commit()
+    mk(env)                                                                 # kuzatuv yoqdi → shart bajarildi
+    env.db.refresh(inviter)
+    assert inviter.balance == 5000 and env.user.ref_paid_at is not None
+    ev = events(env, "REF_BONUS")
+    assert len(ev) == 1 and ev[0].user_id == inviter.id and "+5 000" in BOT.render(env.db, ev[0], inviter)[0]
+    mk(env, inv="8006")                                                     # ikkinchi kuzatuv — bonus qayta berilmaydi
+    env.db.refresh(inviter)
+    assert inviter.balance == 5000 and BL.referral_stats(env.db, inviter.id) == {"invited": 1, "paid": 1, "total": 5000}
+    text, kb = BOT.ref_view(env.db, inviter)
+    assert f"https://t.me/fake_bot?start=ref{inviter.id}" in text and "5 000" in text and kb["inline_keyboard"][0][0]["url"].startswith("https://t.me/share/url")
+
+
+def test_referral_bonus_is_not_paid_for_a_shop_that_existed_before_the_invited_user_joined(env):
+    D.set_cfg(env.db, {"referralBonus": 5000})
+    inviter = D.User(tg_id=3002, name="Vali", lang="uz")
+    env.db.add(inviter)
+    env.db.flush()
+    env.user.ref_by, env.shop.created_at = inviter.id, D.now() - timedelta(days=30)   # eski do'kon yangi akkauntga ko'chirilgan
+    env.db.commit()
+    mk(env)
+    env.db.refresh(inviter)
+    assert not inviter.balance and env.user.ref_paid_at is None and not events(env, "REF_BONUS")
+
+
+def test_referral_programme_is_announced_to_everyone_exactly_once(env):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    env.db.add(D.User(tg_id=2003, name="Boshqa", lang="ru"))
+    env.db.commit()
+    c, h = TestClient(app), {"X-Requested-With": "taymslot"}
+    assert c.post("/api/login", json={"login": "admin", "password": "admin-pass"}).status_code == 200
+    assert "announced" not in c.post("/api/settings", json={"referralBonus": 0}, headers=h).json() and not events(env, "REF_ANNOUNCE")
+    assert c.post("/api/settings", json={"referralBonus": 7000}, headers=h).json()["announced"] == 2
+    assert "announced" not in c.post("/api/settings", json={"referralBonus": 9000}, headers=h).json()
+    env.db.expire_all()
+    ev = events(env, "REF_ANNOUNCE")
+    text = BOT.render(env.db, ev[0], env.user)[0]
+    assert len(ev) == 2 and "9 000" in text and f"start=ref{env.user.id}" in text and "kuzatuv yoqishi" in text
+    assert c.get("/users/5").status_code == 200 and c.get("/referrals").status_code == 200 and c.get("/nope").status_code == 404
+    r = c.get("/api/referrals").json()
+    assert r["bonus"] == 9000 and r["announced"] is True
+    s = c.get("/api/stats").json()
+    assert len(s["days"]) == 30 and len(s["hours"]) == 24 and s["funnel"][0] == ["Botga kirgan", 2] and s["referrals"]["bonus"] == 9000
+
+
+def test_every_booking_is_announced_to_all_other_users_with_a_picture(env):
+    writes(env)
+    other = D.User(tg_id=2003, name="Boshqa", lang="uz")
+    env.db.add(other)
+    env.db.commit()
+    w = mk(env, "BOOK")
+    assert w.qty == 224 and TW.check(env.db, w) == "booked"
+    ev = events(env, "PUBLIC_BOOKED")
+    assert [e.user_id for e in ev] == [other.id]                            # egasiga o'zining xabari boradi, bu — qolganlarga
+    p = ev[0].payload
+    assert p["qty"] == 224 and p["invoice"] == "110001001••••" and "Sinov" not in str(p)       # do'kon nomi va to'liq raqam yo'q
+    env.tg.sent.clear()
+    BOT.dispatch(env.db)
+    photo = next(q for m, q in env.tg.sent if m == "sendPhoto")
+    assert photo["chat_id"] == 2003 and "224 dona tovar" in photo["caption"] and "bayt" in photo["photo"]
+    D.set_cfg(env.db, {"publicBookings": False})                           # admin o'chirsa — umumiy xabar ketmaydi
+    assert TW.mask("12345") == "••••"

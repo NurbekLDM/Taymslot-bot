@@ -22,6 +22,7 @@ E = html.escape
 FIELDS = {
     "bookingPrice": ("1 ta surish narxi, so'm", int, 0, 10_000_000),
     "welcomeBonus": ("Yangi foydalanuvchiga bonus, so'm", int, 0, 10_000_000),
+    "referralBonus": ("Taklif bonusi, so'm", int, 0, 10_000_000),
     "managerPhone": ("Menejer telefoni yoki emaili", str, 0, 200),
     "paymentText": ("To'lov ko'rsatmasi (botda «Balansni to'ldirish»)", str, 0, 2000),
     "supportContact": ("Yordam kontakti", str, 0, 200),
@@ -114,7 +115,7 @@ def settings_view(db) -> tuple[str, dict]:
     lines = ["⚙️ <b>Sozlamalar</b>", "", f"Xizmat: {_on(c.get('enabled', True))}", f"Uzum'da band qilish: {_on(c.get('writesEnabled'))}", ""]
     for k, (name, kind, _, _) in FIELDS.items():
         v = c.get(k)
-        lines.append(f"{name}: <b>{money(v) if kind is int and k in ('bookingPrice', 'welcomeBonus') else E(str(v if v not in (None, '') else '—'))[:300]}</b>")
+        lines.append(f"{name}: <b>{money(v) if kind is int and k in ('bookingPrice', 'welcomeBonus', 'referralBonus') else E(str(v if v not in (None, '') else '—'))[:300]}</b>")
     rows = [[("Xizmat: " + ("o'chirish" if c.get("enabled", True) else "yoqish"), "a:t:enabled"),
              ("Band qilish: " + ("o'chirish" if c.get("writesEnabled") else "yoqish"), "a:t:writesEnabled")]]
     keys = list(FIELDS)
@@ -414,7 +415,8 @@ def on_text(db, u: D.User, cid: int, text: str, mid: int | None = None, msg: dic
         TW.audit(db, None, "ADMIN_SETTINGS", "success", _actor(u), {} if k == "paymentText" else {k: val})
         u.state = None
         db.commit()
-        TG.send(cid, f"✅ Saqlandi: {E(name)}")
+        sent = TW.referral_announce(db, _actor(u)) if k == "referralBonus" else 0
+        TG.send(cid, f"✅ Saqlandi: {E(name)}" + (f"\n📣 Taklif dasturi haqida e'lon {sent} ta foydalanuvchiga yuborildi." if sent else ""))
         TG.send(cid, *settings_view(db))
         return True
     if s in ("adm_bc", "adm_bc2") and mid and any((msg or {}).get(k) for k in MEDIA):

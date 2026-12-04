@@ -311,6 +311,40 @@ def _notify_admin(db, w: W, shop: D.Shop, b: B, start, end, old_from=None, old_t
                                  "trigger": b.trigger}, f"admbook:{b.id}:{ms(start)}")
 
 
+def mask(number) -> str:
+    """Nakladnoy raqami hammaga ko'rinadigan xabarda: oxirgi 4 raqam yashiriladi."""
+    n = str(number or "")
+    return (n[:-4] if len(n) > 6 else "") + "••••"
+
+
+def _notify_all(db, w: W, shop: D.Shop, b: B, start, end, old_from=None, now: datetime | None = None) -> None:
+    """Bot nakladnoyni surdi / slot oldi — qolgan hamma foydalanuvchiga rasmli xabar (do'kon nomi va to'liq raqam ko'rsatilmaydi)."""
+    if not D.cfg(db).get("publicBookings", True):
+        return
+    now = now or _now()
+    qty = w.qty or db.scalar(select(D.Invoice.qty).where(D.Invoice.shop_id == shop.id, D.Invoice.external_id == w.invoice_external_id).limit(1))
+    total = db.query(B).filter(B.status == "BOOKED").count()
+    p = {"bookingId": b.id, "invoice": mask(w.invoice_number or w.invoice_external_id), "qty": int(qty) if qty else None, "slotFrom": iso(start), "slotTo": iso(end),
+         "movedFrom": iso(old_from) if old_from else None, "searchSec": max(0, int((now - aware(w.created_at)).total_seconds())) if w.created_at else None,
+         "checks": int(w.checks or 0), "total": total}
+    for uid in audience(db):
+        if uid != w.user_id:
+            emit(db, uid, "PUBLIC_BOOKED", p, f"pub:{b.id}:{ms(start)}:{uid}")
+
+
+def referral_announce(db, actor: str = "admin") -> int:
+    """«Do'stlarni taklif qilish dasturi ishga tushdi» — hamma foydalanuvchiga BIR MARTA (bonus summasi birinchi marta 0 dan katta qilinganda)."""
+    c = D.cfg(db)
+    if int(c.get("referralBonus") or 0) <= 0 or c.get("referralAnnounced"):
+        return 0
+    ids = audience(db)
+    for uid in ids:
+        emit(db, uid, "REF_ANNOUNCE", {}, f"refann:{uid}")
+    audit(db, None, "REFERRAL_ANNOUNCE", "success", actor, {"recipients": len(ids), "bonus": int(c.get("referralBonus") or 0)})
+    D.set_cfg(db, {"referralAnnounced": True})
+    return len(ids)
+
+
 def _notify(db, w: W, shop: D.Shop, type_: str, dedupe: str, **extra) -> None:
     emit(db, w.user_id, type_, {"watchId": w.id, "shop": shop.name, "shopId": shop.id, "invoice": w.invoice_number, **extra}, f"tsw:{w.id}:{dedupe}")
 
@@ -697,6 +731,7 @@ def _finish(db, w: W, b: B, shop: D.Shop, now: datetime, start, end, ref: str | 
     audit(db, w, "TIMESLOT_BOOK", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "uzumRef": ref, "trigger": b.trigger, **extra})
     _notify(db, w, shop, "TIMESLOT_BOOKED", "booked", slotFrom=iso(start), slotTo=iso(end), trigger=b.trigger, **extra)
     _notify_admin(db, w, shop, b, start, end, *((w.moving_from, w.moving_to) if moving(w) else ()))
+    _notify_all(db, w, shop, b, start, end, w.moving_from if moving(w) else None, now)
     if row is not None and not moving(w) and D.cfg(db).get("seekEarlier"):   # standart: bot bitta nakladnoyga bir marta yozadi
         _seek_start(w, row, now)
 
@@ -916,6 +951,7 @@ def _move_check(db, w: W, b: B, shop: D.Shop, slot: dict, row: dict | None, now:
     audit(db, w, "TIMESLOT_MOVE", "success", b.actor or "watcher", {"slotFrom": iso(start), "slotTo": iso(end), "previousFrom": iso(old_from), "previousTo": iso(old_to)})
     _notify(db, w, shop, "TIMESLOT_BOOKED", f"moved:{ms(start)}", slotFrom=iso(start), slotTo=iso(end), movedFrom=iso(old_from), movedTo=iso(old_to))
     _notify_admin(db, w, shop, b, start, end, old_from, old_to)
+    _notify_all(db, w, shop, b, start, end, old_from, now)
     rem = updates(row)
     w.updates_left = rem
     if rem is None or rem <= 0:
@@ -1203,7 +1239,8 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
     w = W(user_id=user.id, shop_id=shop.id, invoice_external_id=ext, invoice_number=str(row.get("invoiceNumber") or ext),
           stock_id=str(stock["id"]) if stock.get("id") is not None else None, stock_title=stock.get("title"), pool_source=stock.get("poolSource") or "FULLFILMENT",
           date_from=df, date_to=dt, time_from=tf, time_to=tt, mode=mode, idempotency_key=str(uuid.uuid4()), status="ACTIVE",
-          checks=0, failures=0, forbidden_count=0, created_by=actor[:200], created_at=now, updated_at=now, next_check_at=now)
+          checks=0, failures=0, forbidden_count=0, created_by=actor[:200], created_at=now, updated_at=now, next_check_at=now,
+          qty=int(row["totalToStock"]) if str(row.get("totalToStock") or "").isdigit() else None)
     if mode == "BOOK":
         w.consent_at, w.consent_by = now, actor[:200]
     if old:
@@ -1215,6 +1252,10 @@ def create_watch(db, user: D.User, shop: D.Shop, invoice_external_id: str, df: d
     _log(w, "created", ("Avtomatik kuzatuv yaratildi" if auto else "Kuzatuv yaratildi") + (" (topilsa band qilish, rozilik berilgan)" if mode == "BOOK" else " (faqat xabar berish)"), now)
     audit(db, w, "TIMESLOT_AUTO_WATCH" if auto else "TIMESLOT_WATCH_CREATE", "success", actor,
           {"mode": mode, "dateFrom": df.isoformat(), "dateTo": dt.isoformat(), "timeFrom": tf, "timeTo": tt})
+    ref = BL.referral_reward(db, user)                                # taklif qilingan foydalanuvchi sharti bajardi: do'kon ulangan + kuzatuv yoqildi
+    if ref:
+        audit(db, w, "REFERRAL_BONUS", "success", "system", {"inviter": ref[0].id, "amount": ref[1]}, user_id=user.id)
+        emit(db, ref[0].id, "REF_BONUS", {"amount": ref[1], "balance": int(ref[0].balance or 0), "friend": user.name or user.username or str(user.tg_id)}, f"refbonus:{user.id}")
     db.commit()
     return w
 

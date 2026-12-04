@@ -33,6 +33,7 @@ def _upsert(db, shop: D.Shop, row: dict, now: datetime) -> tuple[D.Invoice, bool
     inv.reserved_from, inv.reserved_to = (TW.parse_ts(r.get("timeFrom")), TW.parse_ts(r.get("timeTo"))) if r else (None, None)
     inv.updates_left, inv.stock_title, inv.updated_at = TW.updates(row), stock.get("title"), now
     inv.stock_id = str(stock["id"]) if stock.get("id") is not None else inv.stock_id
+    inv.qty = int(row["totalToStock"]) if str(row.get("totalToStock") or "").isdigit() else inv.qty
     return inv, new
 
 

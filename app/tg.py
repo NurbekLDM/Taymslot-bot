@@ -37,6 +37,21 @@ class Telegram:
             raise TgError(int(data.get("error_code") or r.status_code), str(data.get("description") or ""), (data.get("parameters") or {}).get("retry_after"))
         return data.get("result")
 
+    def upload(self, method: str, files: dict, **params: Any) -> Any:
+        """Fayl bilan chaqiruv (multipart): sendPhoto va h.k."""
+        import json
+
+        import httpx
+        try:
+            r = self._http.post(self._base + method, files=files, timeout=40,
+                                data={k: (v if isinstance(v, str) else json.dumps(v)) for k, v in params.items() if v is not None})
+            data = r.json()
+        except (httpx.HTTPError, ValueError) as e:
+            raise TgError(0, f"aloqa xatosi: {type(e).__name__}") from None
+        if not data.get("ok"):
+            raise TgError(int(data.get("error_code") or r.status_code), str(data.get("description") or ""), (data.get("parameters") or {}).get("retry_after"))
+        return data.get("result")
+
 
 class FakeTelegram:
     """Testlar va TELEGRAM_MODE=fake: hech narsa yuborilmaydi, chaqiruvlar `sent` da saqlanadi."""
@@ -53,7 +68,10 @@ class FakeTelegram:
             raise self.fail
         self.sent.append((method, params))
         self._id += 1
-        return {"message_id": self._id, "username": "fake_bot"} if method != "answerCallbackQuery" else True
+        return {"message_id": self._id, "username": "fake_bot", "photo": [{"file_id": f"file-{self._id}"}]} if method != "answerCallbackQuery" else True
+
+    def upload(self, method: str, files: dict, **params: Any) -> Any:
+        return self.call(method, **params, **{k: f"<{len(v[1])} bayt>" for k, v in files.items()})
 
 
 _api = None
@@ -71,6 +89,28 @@ def api():
 def set_api(a) -> None:
     global _api
     _api = a
+    _me.clear()
+
+
+_me: dict = {}
+
+
+def username() -> str:
+    """Botning @username'i (taklif havolasi uchun) — bir marta so'raladi."""
+    if "u" not in _me:
+        try:
+            _me["u"] = str((api().call("getMe") or {}).get("username") or "")
+        except TgError:
+            return ""
+    return _me["u"]
+
+
+def photo(chat_id: int, image, caption: str = "", markup: dict | None = None) -> Any:
+    """Rasm yuborish: image — PNG baytlari (yuklanadi) yoki oldin yuklangan rasmning file_id'si."""
+    kw = dict(chat_id=chat_id, caption=caption[:1024] or None, parse_mode="HTML", reply_markup=markup)
+    if isinstance(image, (bytes, bytearray)):
+        return api().upload("sendPhoto", {"photo": ("taymslot.png", bytes(image), "image/png")}, **kw)
+    return api().call("sendPhoto", photo=image, **kw)
 
 
 def send(chat_id: int, text: str, markup: dict | None = None, silent: bool = False) -> Any:

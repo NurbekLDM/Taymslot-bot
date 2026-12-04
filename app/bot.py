@@ -21,6 +21,7 @@ from app import accounts as AC
 from app import auto as AU
 from app import billing as BL
 from app import botadmin as ADM
+from app import card as CARD
 from app import db as D
 from app import tg as TG
 from app import uzum as U
@@ -78,7 +79,56 @@ def parse_cb(data: str, now: datetime | None = None) -> tuple[str, int, datetime
 
 def menu(lang: str) -> dict:
     return {"keyboard": [[{"text": t(lang, "m_slots")}, {"text": t(lang, "m_new")}], [{"text": t(lang, "m_shops")}, {"text": t(lang, "m_sub")}],
-                         [{"text": t(lang, "m_help")}, {"text": t(lang, "m_lang")}]], "resize_keyboard": True}
+                         [{"text": t(lang, "m_ref")}], [{"text": t(lang, "m_help")}, {"text": t(lang, "m_lang")}]], "resize_keyboard": True}
+
+
+def ref_link(u: D.User) -> str:
+    return f"https://t.me/{TG.username()}?start=ref{u.id}"
+
+
+def ref_view(db, u: D.User) -> tuple[str, dict | None]:
+    """Do'st taklif qilish: shaxsiy havola, shart va natijalar."""
+    from urllib.parse import quote
+    L, a, link = u.lang, BL.referral_bonus(db), ref_link(u)
+    share = {"inline_keyboard": [[{"text": t(L, "ref_share"), "url": f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(t(L, 'ref_share_text'))}"}]]}
+    if a <= 0:
+        return t(L, "ref_off", link=link), share
+    st = BL.referral_stats(db, u.id)
+    return t(L, "ref_view", a=money(a), cond=t(L, "ref_cond"), link=link, n=st["invited"], k=st["paid"], sum=money(st["total"])), share
+
+
+def public_text(L: str, p: dict) -> str:
+    """Hammaga boradigan «nakladnoy surildi» xabarining matni (rasm ostidagi izoh)."""
+    n, new = E(str(p.get("invoice") or "")), f"{CARD.day_label(L, p.get('slotFrom'))}, {TW.parse_ts(p.get('slotFrom')).astimezone(TZ):%H:%M}" if p.get("slotFrom") else "—"
+    lines = [t(L, "pub_head_moved" if p.get("movedFrom") else "pub_head_booked"), "",
+             t(L, "pub_qty", q=money(p["qty"]), n=n) if p.get("qty") else t(L, "pub_noqty", n=n)]
+    if p.get("movedFrom"):
+        d = CARD.gain_days(p)
+        lines.append(t(L, "pub_moved", old=CARD.day_label(L, p["movedFrom"], False), new=new) + (t(L, "pub_gain", d=d) if d > 0 else ""))
+    else:
+        lines.append(t(L, "pub_slot", new=new))
+    return "\n".join(lines + ["", t(L, "pub_cta")])
+
+
+_cards: dict[tuple, str] = {}                                         # (band qilish, til) → Telegram file_id: rasm bir marta yuklanadi
+
+
+def send_public(u: D.User, p: dict, text: str) -> None:
+    key = (p.get("bookingId"), p.get("slotFrom"), u.lang)
+    fid = _cards.get(key)
+    if fid is None:
+        png = CARD.booked({**p, "bot": TG.username()}, u.lang)
+        if png is None:                                               # Pillow yo'q yoki chizilmadi — matnning o'zi ketadi
+            TG.send(u.tg_id, text)
+            return
+        res = TG.photo(u.tg_id, png, text)
+        ph = (res or {}).get("photo") if isinstance(res, dict) else None
+        if ph:
+            if len(_cards) > 200:
+                _cards.clear()
+            _cards[key] = ph[-1]["file_id"]
+        return
+    TG.photo(u.tg_id, fid, text)
 
 
 def dm(d) -> str:
@@ -188,6 +238,16 @@ def render(db, ev: D.Event, u: D.User) -> tuple[str, dict | None] | None:
         return t(L, "ev_topup", a=money(p.get("amount")), b=money(p.get("balance"))), None
     if ty == "SUB_GRANT":
         return t(L, "ev_grant", until=E(str(p.get("until") or "—"))), None
+    if ty == "PUBLIC_BOOKED":
+        return public_text(L, p), None
+    if ty == "REF_ANNOUNCE":
+        a = BL.referral_bonus(db)
+        return (t(L, "ev_ref_announce", a=money(a), cond=t(L, "ref_cond"), link=ref_link(u)), None) if a > 0 else None
+    if ty == "REF_JOINED":
+        a = BL.referral_bonus(db)
+        return (t(L, "ev_ref_joined", name=E(str(p.get("name") or "—")), a=money(a)), None) if a > 0 else None
+    if ty == "REF_BONUS":
+        return t(L, "ev_ref_bonus", a=money(p.get("amount")), name=E(str(p.get("friend") or "—")), b=money(u.balance)), None
     if ty == "ADMIN_MESSAGE":
         return E(str(p.get("text") or "")) or ("" if p.get("copy") else "—"), None
     if ty == "MANAGER_CHANGE":
@@ -243,6 +303,8 @@ def dispatch(db, limit: int = 50) -> int:
             cp = (ev.payload or {}).get("copy") if ev.type == "ADMIN_MESSAGE" else None
             if cp:                                                        # rasmli / faylli umumiy xabar: adminning xabari aynan ko'chiriladi
                 TG.copy(u.tg_id, cp["chat"], cp["mid"])
+            elif ev.type == "PUBLIC_BOOKED":
+                send_public(u, ev.payload or {}, out[0])
             else:
                 TG.send(u.tg_id, out[0], out[1], silent=ev.type in SILENT)
             ev.status, ev.sent_at = "SENT", D.now()
@@ -532,6 +594,12 @@ def on_message(db, msg: dict) -> None:
         return
     cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
     if new or cmd == "/start":
+        arg = text.split()[1] if cmd == "/start" and len(text.split()) > 1 else ""
+        if new and arg.startswith("ref") and arg[3:].isdigit():       # taklif havolasi: faqat botga birinchi marta kirgan odam sanaladi
+            inviter = db.get(D.User, int(arg[3:]))
+            if inviter is not None and inviter.id != u.id and not inviter.is_blocked:
+                u.ref_by = inviter.id
+                TW.emit(db, inviter.id, "REF_JOINED", {"name": u.name or u.username or str(u.tg_id)}, f"refjoin:{u.id}")
         bonus = BL.welcome(db, u)
         u.state = None
         db.commit()
@@ -543,12 +611,14 @@ def on_message(db, msg: dict) -> None:
         db.commit()
         TG.send(cid, t(L, "cancelled"), menu(L))
         return
-    labels = {k: T[k] for k in ("m_slots", "m_new", "m_shops", "m_sub", "m_help", "m_lang")}
+    labels = {k: T[k] for k in ("m_slots", "m_new", "m_shops", "m_sub", "m_help", "m_lang", "m_ref")}
     key = next((k for k, pair in labels.items() if text in pair), None)
     if cmd in ("/slot", "/slots", "/taymslot", "/timeslot"):
         key = "m_slots"
     elif cmd == "/help":
         key = "m_help"
+    elif cmd in ("/taklif", "/ref", "/invite"):
+        key = "m_ref"
     elif cmd == "/id":
         db.commit()
         TG.send(cid, f"ID: <code>{u.tg_id}</code>")
@@ -565,6 +635,8 @@ def on_message(db, msg: dict) -> None:
             TG.send(cid, *shops_view(db, u))
         elif key == "m_sub":
             TG.send(cid, *sub_view(db, u))
+        elif key == "m_ref":
+            TG.send(cid, *ref_view(db, u))
         elif key == "m_help":
             c = D.cfg(db).get("supportContact")
             TG.send(cid, t(L, "help", support=t(L, "support", c=E(c)) if c else ""), menu(L))

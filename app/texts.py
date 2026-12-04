@@ -259,6 +259,41 @@ T.update({
 })
 
 
+T.update({
+    "m_ref": ("🎁 Do'st taklif qilish", "🎁 Пригласить друга"),
+    "ref_cond": ("<b>Shart:</b> do'stingiz botga sizning havolangiz orqali kirishi, o'z do'konini ulashi va nakladnoy uchun kuzatuv yoqishi kerak. "
+                 "Shundan keyin bonus balansingizga avtomatik tushadi.",
+                 "<b>Условие:</b> друг должен зайти в бот по вашей ссылке, подключить свой магазин и включить отслеживание для накладной. "
+                 "После этого бонус автоматически зачислится на ваш баланс."),
+    "ref_view": ("🎁 <b>Do'stlarni taklif qiling</b>\n\nHar bir taklif qilgan do'stingiz uchun <b>{a} so'm</b> bonus oling.\n\n{cond}\n\n🔗 Sizning havolangiz:\n{link}\n\n"
+                 "Taklif qilinganlar: <b>{n}</b>\nShartni bajarganlar: <b>{k}</b>\nOlingan bonus: <b>{sum} so'm</b>",
+                 "🎁 <b>Приглашайте друзей</b>\n\nЗа каждого приглашённого друга получайте бонус <b>{a} сум</b>.\n\n{cond}\n\n🔗 Ваша ссылка:\n{link}\n\n"
+                 "Приглашено: <b>{n}</b>\nВыполнили условие: <b>{k}</b>\nПолучено бонусов: <b>{sum} сум</b>"),
+    "ref_off": ("🎁 <b>Do'stlarni taklif qilish</b>\n\nDastur hozircha ishga tushmagan. Ishga tushganda sizga xabar beramiz.\n\n🔗 Sizning havolangiz:\n{link}",
+                "🎁 <b>Приглашение друзей</b>\n\nПрограмма пока не запущена. Мы сообщим, когда она начнёт работать.\n\n🔗 Ваша ссылка:\n{link}"),
+    "ref_share": ("📨 Do'stga yuborish", "📨 Отправить другу"),
+    "ref_share_text": ("Uzum FBO nakladnoyi uchun taymslotni o'zi topib, band qilib beradigan bot. Sinab ko'ring:",
+                       "Бот, который сам находит и бронирует таймслот для накладной Uzum FBO. Попробуйте:"),
+    "ev_ref_announce": ("🎉 <b>Do'stlarni taklif qilish dasturi ishga tushdi!</b>\n\nDo'stingizni botga taklif qiling va har biri uchun <b>{a} so'm</b> bonus oling.\n\n{cond}\n\n"
+                        "🔗 Sizning havolangiz:\n{link}",
+                        "🎉 <b>Запущена программа приглашения друзей!</b>\n\nПриглашайте друзей в бот и получайте <b>{a} сум</b> бонуса за каждого.\n\n{cond}\n\n"
+                        "🔗 Ваша ссылка:\n{link}"),
+    "ev_ref_joined": ("👋 Havolangiz orqali yangi foydalanuvchi qo'shildi: <b>{name}</b>.\nU do'kon ulab, nakladnoyga kuzatuv yoqsa — sizga <b>{a} so'm</b> bonus tushadi.",
+                      "👋 По вашей ссылке пришёл новый пользователь: <b>{name}</b>.\nКогда он подключит магазин и включит отслеживание — вы получите бонус <b>{a} сум</b>."),
+    "ev_ref_bonus": ("🎁 Taklif bonusi: <b>+{a} so'm</b>\nDo'stingiz <b>{name}</b> do'kon ulab, kuzatuv yoqdi.\nBalans: {b} so'm",
+                     "🎁 Бонус за приглашение: <b>+{a} сум</b>\nВаш друг <b>{name}</b> подключил магазин и включил отслеживание.\nБаланс: {b} сум"),
+    "pub_head_moved": ("🚀 <b>Botimiz yana bir nakladnoyni yaqinroq kunga surib berdi!</b>", "🚀 <b>Наш бот перенёс ещё одну накладную на более раннюю дату!</b>"),
+    "pub_head_booked": ("🚀 <b>Botimiz yana bir nakladnoy uchun taymslot olib berdi!</b>", "🚀 <b>Наш бот забронировал таймслот ещё для одной накладной!</b>"),
+    "pub_qty": ("📦 <b>{q} dona tovar</b> · nakladnoy №{n}", "📦 <b>{q} шт. товара</b> · накладная №{n}"),
+    "pub_noqty": ("📦 Nakladnoy №{n}", "📦 Накладная №{n}"),
+    "pub_moved": ("📅 {old} → <b>{new}</b>", "📅 {old} → <b>{new}</b>"),
+    "pub_gain": (" ({d} kun oldinga)", " (на {d} дн. раньше)"),
+    "pub_slot": ("📅 Taymslot: <b>{new}</b>", "📅 Таймслот: <b>{new}</b>"),
+    "pub_cta": ("🤔 Sizning nakladnoyingiz hali ham uzoq kunda turibdimi?\n👇 «➕ Yangi kuzatuv» ni bosing — sizni ham oldinga suramiz!",
+                "🤔 Ваша накладная всё ещё стоит на далёкой дате?\n👇 Нажмите «➕ Новое отслеживание» — перенесём и вашу!"),
+})
+
+
 def t(lang: str, key: str, **kw) -> str:
     pair = T.get(key)
     if pair is None:

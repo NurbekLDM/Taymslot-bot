@@ -43,6 +43,8 @@ class User(Base):
     chat_ok: Mapped[bool] = mapped_column(Boolean, default=True)                # bot bloklangan bo'lsa False
     state: Mapped[dict | None] = mapped_column(JSON)                            # botdagi suhbat holati
     note: Mapped[str | None] = mapped_column(Text)
+    ref_by: Mapped[int | None] = mapped_column(Integer, index=True)             # kim taklif qilgan (users.id)
+    ref_paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))   # taklif qiluvchiga bonus berilgan payt
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -109,6 +111,7 @@ class Invoice(Base):
     updates_left: Mapped[int | None] = mapped_column(Integer)
     stock_title: Mapped[str | None] = mapped_column(String(300))
     stock_id: Mapped[str | None] = mapped_column(String(32))                    # ombor ID (slot statistikasi shu bo'yicha)
+    qty: Mapped[int | None] = mapped_column(Integer)                            # nakladnoydagi tovar soni (totalToStock)
     mark: Mapped[str | None] = mapped_column(String(12))                        # None | ASKED | WATCH | SKIPPED | FAILED | DECLINED | OLD
     mark_code: Mapped[str | None] = mapped_column(String(40))
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
@@ -126,6 +129,7 @@ class Watch(Base):
     stock_id: Mapped[str | None] = mapped_column(String(32))
     stock_title: Mapped[str | None] = mapped_column(String(300))
     pool_source: Mapped[str | None] = mapped_column(String(32))
+    qty: Mapped[int | None] = mapped_column(Integer)                            # nakladnoydagi tovar soni
     date_from: Mapped[date] = mapped_column(Date)
     date_to: Mapped[date] = mapped_column(Date)
     time_from: Mapped[str] = mapped_column(String(5))
@@ -286,6 +290,8 @@ DEFAULTS = {
     "enabled": True, "writesEnabled": settings.uzum_writes_enabled, "fboIntervalSeconds": 5, "fboSessionGapMs": 500, "fboMaxRps": 10,
     "invoiceSyncSeconds": 120, "seekEarlier": False, "bookingPrice": 20000, "welcomeBonus": 0, "managerPhone": settings.manager_phone,
     "paymentText": "To'lov uchun administratorga yozing.", "supportContact": "",
+    "referralBonus": 0,                                               # taklif bonusi (so'm); 0 = dastur o'chiq
+    "publicBookings": True,                                           # har surilgan nakladnoy haqida hamma foydalanuvchiga rasmli xabar
 }
 
 
@@ -304,7 +310,7 @@ def set_cfg(db, patch: dict) -> dict:
     return cfg(db)
 
 
-SCHEMA = 5                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
+SCHEMA = 6                                                            # model o'zgarganda oshiriladi → yetishmayotgan ustunlar qo'shiladi
 
 
 def _add_missing_columns() -> None:

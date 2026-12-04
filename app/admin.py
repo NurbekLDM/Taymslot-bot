@@ -62,9 +62,17 @@ def bad(e: Exception) -> HTTPException:
     return HTTPException(400, getattr(e, "message", None) or str(e))
 
 
+PAGES = ("users", "watches", "shops", "payments", "referrals", "broadcast", "accounts", "settings", "audit")
+
+
 @router.get("/")
 def index():
-    return FileResponse(STATIC / "admin.html")
+    return FileResponse(STATIC / "admin.html", headers={"Cache-Control": "no-cache"})
+
+
+for _p in PAGES:                                                      # har sahifaning o'z manzili bor: /users, /users/12, /watches/5 … (hammasi bitta ilova)
+    router.add_api_route(f"/{_p}", index, methods=["GET"], include_in_schema=False)
+    router.add_api_route(f"/{_p}/{{sub}}", index, methods=["GET"], include_in_schema=False)
 
 
 @router.post("/api/login")
@@ -91,41 +99,125 @@ def logout(response: Response):
 
 # ─── statistika ─────────────────────────────────────────────────────────────────
 
+def _tday(v):
+    v = D.aware(v)
+    return v.astimezone(TW.TZ).date() if v else None
+
+
 @router.get("/api/stats")
 def stats(db=Depends(get_db), _=Depends(auth)):
     now, c = D.now(), D.cfg(db)
     cnt = lambda q: db.scalar(q) or 0   # noqa: E731
     month = BL.month_start()
-    days = []
-    for i in range(13, -1, -1):
-        a = (now - timedelta(days=i)).astimezone(TW.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-        b = a + timedelta(days=1)
-        days.append({"day": f"{a:%d.%m}",
-                     "bookings": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.created_at >= a, D.Booking.created_at < b)),
-                     "users": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= a, D.User.created_at < b))})
+    since = (now - timedelta(days=29)).astimezone(TW.TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    week = now - timedelta(days=7)
+    # 30 kunlik qatorlar: bitta so'rov bilan o'qib, Toshkent kuni bo'yicha yig'iladi
+    keys = [(since + timedelta(days=i)).date() for i in range(30)]
+    series = {k: {"day": f"{k:%d.%m}", "bookings": 0, "refused": 0, "users": 0, "revenue": 0, "topups": 0, "watches": 0} for k in keys}
+
+    def add(day, field, n=1):
+        if day in series:
+            series[day][field] += n
+    books = list(db.execute(select(D.Booking.created_at, D.Booking.status, D.Booking.user_id, D.Booking.shop_id).where(D.Booking.created_at >= since)))
+    for at, st, _u, _s in books:
+        if st == "BOOKED":
+            add(_tday(at), "bookings")
+        elif st == "FAILED":
+            add(_tday(at), "refused")
+    for (at,) in db.execute(select(D.User.created_at).where(D.User.created_at >= since)):
+        add(_tday(at), "users")
+    for (at,) in db.execute(select(D.Watch.created_at).where(D.Watch.created_at >= since)):
+        add(_tday(at), "watches")
+    for at, kind, amount in db.execute(select(D.Payment.created_at, D.Payment.kind, D.Payment.amount).where(D.Payment.created_at >= since, D.Payment.kind.in_(("CHARGE", "REFUND", "TOPUP")))):
+        add(_tday(at), "topups" if kind == "TOPUP" else "revenue", int(amount or 0) if kind == "TOPUP" else -int(amount or 0))
+    # urinishlar: yutilgan / rad etilgan
+    ok_all = cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED"))
+    bad_all = cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "FAILED"))
+    ok7 = sum(1 for at, st, *_ in books if st == "BOOKED" and D.aware(at) >= week)
+    bad7 = sum(1 for at, st, *_ in books if st == "FAILED" and D.aware(at) >= week)
+    # voronka
+    users = cnt(select(func.count()).select_from(D.User))
+    funnel = [["Botga kirgan", users],
+              ["Do'kon ulagan", cnt(select(func.count(func.distinct(D.Shop.user_id))).where(D.Shop.user_id.is_not(None)))],
+              ["Kuzatuv yoqqan", cnt(select(func.count(func.distinct(D.Watch.user_id))))],
+              ["Slot olgan", cnt(select(func.count(func.distinct(D.Booking.user_id))).where(D.Booking.status == "BOOKED"))],
+              ["Balans to'ldirgan", cnt(select(func.count(func.distinct(D.Payment.user_id))).where(D.Payment.kind == "TOPUP"))]]
+    # qidiruv vaqti (band qilingan kuzatuvlar) va surilgan tovar
+    waits = sorted(max(0, int((D.aware(b_) - D.aware(a_)).total_seconds())) for a_, b_ in
+                   db.execute(select(D.Watch.created_at, D.Watch.booked_at).where(D.Watch.booked_at.is_not(None))) if a_ and b_)
+    # slot qaysi soatda paydo bo'ladi (14 kun)
+    hours = [0] * 24
+    for (at,) in db.execute(select(D.SlotOpening.seen_at).where(D.SlotOpening.initial.is_(False), D.SlotOpening.seen_at >= now - timedelta(days=14))):
+        hours[D.aware(at).astimezone(TW.TZ).hour] += 1
+    # akkauntlar yuklamasi
+    lanes = TW.lanes(db)
+    base = int(c.get("fboIntervalSeconds") or 5)
+    accounts = [{"id": r.id, "phone": U.phone(db, r.id), "status": r.status, "shops": U.shop_count(db, r.id), "lanes": float(lanes.get(r.id) or 0),
+                 "interval": round(max(base, TW.REQ_GAP * float(lanes.get(r.id) or 0)), 1) if lanes.get(r.id) else None} for r in U.rows(db)]
+    # eng faol foydalanuvchilar
+    top = []
+    for uid, n in db.execute(select(D.Booking.user_id, func.count()).where(D.Booking.status == "BOOKED").group_by(D.Booking.user_id).order_by(func.count().desc()).limit(6)):
+        u = db.get(D.User, uid)
+        top.append({"id": uid, "name": (u.name or u.username or str(u.tg_id)) if u else f"#{uid}", "bookings": n,
+                    "paid": -cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.user_id == uid, D.Payment.kind.in_(("CHARGE", "REFUND"))))})
+    recent = []
+    for b_ in db.scalars(select(D.Booking).where(D.Booking.status.in_(("BOOKED", "FAILED", "UNCONFIRMED"))).order_by(D.Booking.id.desc()).limit(10)):
+        w, u, sh = db.get(D.Watch, b_.watch_id), db.get(D.User, b_.user_id), db.get(D.Shop, b_.shop_id)
+        recent.append({"id": b_.id, "watchId": b_.watch_id, "status": b_.status, "trigger": b_.trigger, "slot": TW.slot_label("uz", b_.slot_from, b_.slot_to),
+                       "user": (u.name or u.username or str(u.tg_id)) if u else None, "userId": b_.user_id, "shop": sh.name if sh else None,
+                       "invoice": w.invoice_number if w else None, "qty": w.qty if w else None, "error": b_.error, "createdAt": D.iso(b_.created_at)})
+    ref_paid = cnt(select(func.count()).select_from(D.User).where(D.User.ref_paid_at.is_not(None)))
     tick = (getattr(db.get(D.Setting, "tick"), "value", None) or {}) if settings.serverless else None
     return {
-        "users": cnt(select(func.count()).select_from(D.User)),
+        "users": users,
         "usersActive": cnt(select(func.count()).select_from(D.User).where(or_(D.User.balance > 0, D.User.is_unlimited.is_(True)), D.User.is_blocked.is_(False))),
-        "usersNew7": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= now - timedelta(days=7))),
+        "usersNew7": cnt(select(func.count()).select_from(D.User).where(D.User.created_at >= week)),
+        "usersSeen7": cnt(select(func.count()).select_from(D.User).where(D.User.last_seen_at >= week)),
+        "usersLost": cnt(select(func.count()).select_from(D.User).where(D.User.chat_ok.is_(False))),
         "shops": cnt(select(func.count()).select_from(D.Shop).where(D.Shop.is_active.is_(True), D.Shop.user_id.is_not(None))),
         "watchesActive": cnt(select(func.count()).select_from(D.Watch).where(D.Watch.status.in_(TW.OPEN))),
         "watchesSeeking": cnt(select(func.count()).select_from(D.Watch).where(D.Watch.status == "BOOKED", D.Watch.seek_earlier.is_(True))),
+        "watchesTotal": cnt(select(func.count()).select_from(D.Watch)),
         "bookingsMonth": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger != "MOVE", D.Booking.created_at >= month)),
         "bookingsTotal": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger != "MOVE")),
         "bookingsAuto": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "BOOKED", D.Booking.trigger == "AUTO")),
         "unconfirmed": cnt(select(func.count()).select_from(D.Booking).where(D.Booking.status == "UNCONFIRMED")),
+        "attempts": {"won": ok_all, "lost": bad_all, "won7": ok7, "lost7": bad7},
+        "itemsMoved": cnt(select(func.coalesce(func.sum(D.Watch.qty), 0)).where(D.Watch.booked_at.is_not(None))),
+        "searchMedianSec": waits[len(waits) // 2] if waits else None, "searchFastestSec": waits[0] if waits else None,
         "revenueMonth": -cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind.in_(("CHARGE", "REFUND")), D.Payment.created_at >= month)),
         "revenueTotal": -cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind.in_(("CHARGE", "REFUND")))),
         "bookingPrice": BL.price(db),
         "topupsMonth": cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind == "TOPUP", D.Payment.created_at >= month)),
+        "topupsTotal": cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind == "TOPUP")),
+        "bonusTotal": cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind == "BONUS")),
         "balances": cnt(select(func.coalesce(func.sum(D.User.balance), 0))),
         "eventsFailed": cnt(select(func.count()).select_from(D.Event).where(D.Event.status == "FAILED", D.Event.created_at >= now - timedelta(days=1))),
-        "days": days, "writesEnabled": bool(c.get("writesEnabled")), "enabled": bool(c.get("enabled", True)),
+        "referrals": {"bonus": BL.referral_bonus(db), "invited": cnt(select(func.count()).select_from(D.User).where(D.User.ref_by.is_not(None))), "paid": ref_paid,
+                      "total": cnt(select(func.coalesce(func.sum(D.Payment.amount), 0)).where(D.Payment.kind == "BONUS", D.Payment.note.like(BL.REF_NOTE + "%")))},
+        "days": list(series.values()), "funnel": funnel, "hours": hours, "accounts": accounts, "top": top, "recent": recent,
+        "writesEnabled": bool(c.get("writesEnabled")), "enabled": bool(c.get("enabled", True)),
         "uzum": U.session_state(db), "uzumMode": settings.uzum_mode, "telegram": settings.telegram_mode,
         "workers": {"fastAt": tick.get("at"), "syncAt": tick.get("at"), "checked": tick.get("total") or 0, "slow": 1.0} if tick is not None else
                    {"fastAt": D.iso(WK.state["fast_at"]), "syncAt": D.iso(WK.state["sync_at"]), "checked": WK.state["checked"], "slow": round(TW._slow["f"], 2)},   # noqa: SLF001
     }
+
+
+@router.get("/api/referrals")
+def referrals(db=Depends(get_db), _=Depends(auth)):
+    """Taklif dasturi: kim nechta odam taklif qilgan va taklif qilinganlar shartni bajarganmi."""
+    name = lambda u: (u.name or u.username or str(u.tg_id)) if u else None   # noqa: E731
+    inviters = []
+    for uid, n in db.execute(select(D.User.ref_by, func.count()).where(D.User.ref_by.is_not(None)).group_by(D.User.ref_by).order_by(func.count().desc()).limit(100)):
+        st = BL.referral_stats(db, uid)
+        inviters.append({"id": uid, "name": name(db.get(D.User, uid)), "invited": n, "paid": st["paid"], "total": st["total"]})
+    invited = []
+    for u in db.scalars(select(D.User).where(D.User.ref_by.is_not(None)).order_by(D.User.id.desc()).limit(200)):
+        invited.append({"id": u.id, "name": name(u), "by": u.ref_by, "byName": name(db.get(D.User, u.ref_by)), "createdAt": D.iso(u.created_at), "paidAt": D.iso(u.ref_paid_at),
+                        "shops": db.scalar(select(func.count()).select_from(D.Shop).where(D.Shop.user_id == u.id, D.Shop.is_active.is_(True))) or 0,
+                        "watches": db.scalar(select(func.count()).select_from(D.Watch).where(D.Watch.user_id == u.id)) or 0})
+    c = D.cfg(db)
+    return {"bonus": BL.referral_bonus(db), "announced": bool(c.get("referralAnnounced")), "inviters": inviters, "invited": invited}
 
 
 # ─── foydalanuvchilar ───────────────────────────────────────────────────────────
@@ -135,7 +227,7 @@ def user_dict(db, u: D.User, full: bool = False) -> dict:
     out = {"id": u.id, "tgId": u.tg_id, "username": u.username, "name": u.name, "lang": u.lang, "balance": u.balance or 0,
            "plan": "Cheksiz" if BL.unlimited(u) else None, "canPay": BL.can_pay(db, u),
            "active": lim is not None, "isUnlimited": bool(u.is_unlimited), "isAdmin": BL.is_admin(u), "isBlocked": bool(u.is_blocked), "chatOk": bool(u.chat_ok),
-           "note": u.note, "createdAt": D.iso(u.created_at), "lastSeenAt": D.iso(u.last_seen_at),
+           "note": u.note, "createdAt": D.iso(u.created_at), "lastSeenAt": D.iso(u.last_seen_at), "refBy": u.ref_by, "refPaidAt": D.iso(u.ref_paid_at),
            "shops": db.scalar(select(func.count()).select_from(D.Shop).where(D.Shop.user_id == u.id, D.Shop.is_active.is_(True))) or 0,
            "watches": TW.active_count(db, u.id)}
     if full:
@@ -143,6 +235,9 @@ def user_dict(db, u: D.User, full: bool = False) -> dict:
         out["watchList"] = [watch_dict(db, w) for w in db.scalars(select(D.Watch).where(D.Watch.user_id == u.id).order_by(D.Watch.id.desc()).limit(30))]
         out["payments"] = [pay_dict(db, p) for p in db.scalars(select(D.Payment).where(D.Payment.user_id == u.id).order_by(D.Payment.id.desc()).limit(30))]
         out["bookingsMonth"] = BL.bookings_this_month(db, u.id)
+        inviter = db.get(D.User, u.ref_by) if u.ref_by else None
+        out["refByName"] = (inviter.name or inviter.username or str(inviter.tg_id)) if inviter else None
+        out["referrals"] = BL.referral_stats(db, u.id)
         out["limits"] = lim
     return out
 
@@ -320,12 +415,17 @@ def audit_list(db=Depends(get_db), _=Depends(auth)):
 # ─── sozlamalar va Uzum ulanishi ────────────────────────────────────────────────
 
 EDITABLE = {"enabled": bool, "writesEnabled": bool, "fboIntervalSeconds": (1, 120), "fboSessionGapMs": (100, 10000), "fboMaxRps": (1, 50),
-            "invoiceSyncSeconds": (30, 3600), "bookingPrice": (0, 10_000_000), "welcomeBonus": (0, 10_000_000), "managerPhone": str, "paymentText": str, "supportContact": str}
+            "invoiceSyncSeconds": (30, 3600), "bookingPrice": (0, 10_000_000), "welcomeBonus": (0, 10_000_000), "referralBonus": (0, 10_000_000), "publicBookings": bool, "managerPhone": str, "paymentText": str, "supportContact": str}
+
+
+def _settings(db) -> dict:
+    c = D.cfg(db)
+    return {**{k: v for k, v in c.items() if k in EDITABLE}, "referralAnnounced": bool(c.get("referralAnnounced")), "recipients": len(TW.audience(db))}
 
 
 @router.get("/api/settings")
 def settings_get(db=Depends(get_db), _=Depends(auth)):
-    return {k: v for k, v in D.cfg(db).items() if k in EDITABLE}
+    return _settings(db)
 
 
 @router.post("/api/settings")
@@ -344,8 +444,9 @@ async def settings_set(request: Request, db=Depends(get_db), actor=Depends(auth)
             except (TypeError, ValueError):
                 raise HTTPException(400, f"{k}: raqam kerak") from None
     TW.audit(db, None, "ADMIN_SETTINGS", "success", f"admin:{actor}", {k: v for k, v in patch.items() if k not in ("paymentText",)})
-    out = D.set_cfg(db, patch)
-    return {k: v for k, v in out.items() if k in EDITABLE}
+    D.set_cfg(db, patch)
+    sent = TW.referral_announce(db, f"admin:{actor}") if "referralBonus" in patch else 0   # dastur birinchi marta yoqilganda — hammaga bir martalik e'lon
+    return {**_settings(db), **({"announced": sent} if sent else {})}
 
 
 def _uzum(db, **extra) -> dict:
